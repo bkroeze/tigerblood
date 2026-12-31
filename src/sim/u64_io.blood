@@ -1,0 +1,51 @@
+// Pure-Blood unsigned 64-bit decimal parsing and formatting.
+//
+// Used for CLI arguments (--seed) and failure messages without depending on
+// host stdio or formatting builtins.
+namespace hema.sim
+
+@derive(Copy, Eq, Show)
+pub enum ParseU64Error {
+    Empty,
+    InvalidDigit { index: u64 },
+    Overflow,
+}
+
+/// Parse an unsigned 64-bit decimal integer.
+pub fn parse_u64(s: str) -> Result<u64, ParseU64Error> {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return .Err(.Empty)
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 {
+            return .Err(.InvalidDigit { index: i })
+        }
+        if c > 57u8 {
+            return .Err(.InvalidDigit { index: i })
+        }
+        let digit: u64 = (c - 48u8).to_u64()
+        // Overflow check: acc * 10 + digit > u64.MAX.
+        if acc > (u64.MAX - digit) / 10u64 {
+            return .Err(.Overflow)
+        }
+        acc = acc * 10u64 + digit
+        i = i + 1u64
+    }
+    .Ok(acc)
+}
+
+/// Format an unsigned 64-bit integer as decimal text.
+pub fn format_u64(val: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_u64(val)
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => {
+            assert false
+            "0"
+        }
+    }
+}

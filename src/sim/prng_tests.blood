@@ -1,0 +1,58 @@
+namespace hema.sim
+
+test "splitmix64 reference vectors (seed 0)" {
+    let p = Prng.new(0u64)
+    assert p.next_u64() == 0xE220A8397B1DCDAFu64
+    assert p.next_u64() == 0x6E789E6AA1B965F4u64
+    assert p.next_u64() == 0x06C45D188009454Fu64
+    assert p.next_u64() == 0xF88BB8A8724C81ECu64
+    assert p.next_u64() == 0x1B39896A51A8749Bu64
+}
+
+test "same seed yields same stream" {
+    let a = Prng.new(42u64)
+    let b = Prng.new(42u64)
+    for i in 0..32 {
+        assert a.next_u64() == b.next_u64()
+    }
+}
+
+test "range_u64 stays in bounds and hits all outcomes" {
+    let p = Prng.new(7u64)
+    let counts: [u32; 4] = [0u32; 4]
+    for i in 0..4000 {
+        let v = p.range_u64(10u64, 14u64)
+        assert v >= 10u64
+        assert v < 14u64
+        let idx = v - 10u64
+        counts[idx] = counts[idx] + 1u32
+    }
+    assert counts[0u64] > 800u32
+    assert counts[1u64] > 800u32
+    assert counts[2u64] > 800u32
+    assert counts[3u64] > 800u32
+}
+
+test "range_u64 singleton span" {
+    let p = Prng.new(9u64)
+    for i in 0..8 {
+        assert p.range_u64(5u64, 6u64) == 5u64
+    }
+    assert p.range_u64(0u64, u64.MAX) < u64.MAX
+}
+
+test "chance integer rational bounds" {
+    let p = Prng.new(11u64)
+    for i in 0..16 {
+        assert !p.chance(0u32, 10u32)
+        assert p.chance(10u32, 10u32)
+    }
+    let hits: u32 = 0u32
+    for i in 0..4000 {
+        if p.chance(1u32, 2u32) {
+            hits = hits + 1u32
+        }
+    }
+    assert hits > 1800u32
+    assert hits < 2200u32
+}

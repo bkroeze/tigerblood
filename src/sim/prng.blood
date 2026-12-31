@@ -1,0 +1,51 @@
+// Deterministic PRNG for HEMA simulation.
+//
+// SplitMix64: small state, published reference test vectors, integer-only.
+// No floats and no host randomness.
+namespace hema.sim
+
+@derive(Copy)
+pub struct Prng {
+    state: u64,
+}
+
+pub fn Prng.new(seed: u64) -> Prng {
+    Prng { state: seed }
+}
+
+/// Advance the generator and return the next 64-bit output.
+@overflow(wrap)
+pub fn Prng.next_u64(mut prng: Prng) -> u64 {
+    prng.state = prng.state + 0x9E3779B97F4A7C15u64
+    let z = prng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Uniform value in [min, max).
+pub fn Prng.range_u64(mut prng: Prng, min: u64, max: u64) -> u64 {
+    assert min < max
+    let span = max - min
+    // Reject the biased low tail: threshold = 2^64 % span.
+    let threshold = (u64.MAX % span + 1u64) % span
+    loop {
+        let r = prng.next_u64()
+        if r >= threshold {
+            break min + (r % span)
+        }
+    }
+}
+
+/// Integer rational probability: true with probability num / den.
+pub fn Prng.chance(mut prng: Prng, num: u32, den: u32) -> bool {
+    assert den > 0u32
+    assert num <= den
+    if num == 0u32 {
+        return false
+    }
+    if num == den {
+        return true
+    }
+    prng.range_u64(0u64, den.to_u64()) < num.to_u64()
+}

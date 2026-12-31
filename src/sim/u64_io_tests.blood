@@ -1,0 +1,70 @@
+namespace hema.sim
+
+test "parse_u64 accepts boundaries" {
+    if parse_u64("0") is .Ok(v) {
+        assert v == 0u64
+    } else {
+        assert false
+    }
+    if parse_u64("1") is .Ok(v) {
+        assert v == 1u64
+    } else {
+        assert false
+    }
+    if parse_u64("18446744073709551615") is .Ok(v) {
+        assert v == u64.MAX
+    } else {
+        assert false
+    }
+}
+
+test "parse_u64 rejects empty, non-digits, overflow" {
+    if parse_u64("") is .Err(.Empty) {
+        assert true
+    } else {
+        assert false
+    }
+    if parse_u64("12x") is .Err(.InvalidDigit { index }) {
+        assert index == 2u64
+    } else {
+        assert false
+    }
+    if parse_u64("-1") is .Err(.InvalidDigit { index }) {
+        assert index == 0u64
+    } else {
+        assert false
+    }
+    if parse_u64(" 1") is .Err(.InvalidDigit { index }) {
+        assert index == 0u64
+    } else {
+        assert false
+    }
+    if parse_u64("18446744073709551616") is .Err(.Overflow) {
+        assert true
+    } else {
+        assert false
+    }
+    if parse_u64("99999999999999999999") is .Err(.Overflow) {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "format_u64 matches decimal text" {
+    assert format_u64(0u64) == "0"
+    assert format_u64(1u64) == "1"
+    assert format_u64(42u64) == "42"
+    assert format_u64(18446744073709551615u64) == "18446744073709551615"
+}
+
+test "u64 round trips" {
+    let vals: [u64; 6] = [0u64, 1u64, 9u64, 10u64, 123456789u64, u64.MAX]
+    for v in vals {
+        if parse_u64(format_u64(v)) is .Ok(p) {
+            assert p == v
+        } else {
+            assert false
+        }
+    }
+}
