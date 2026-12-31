@@ -1,0 +1,116 @@
+// Toy replicated register state machine used to validate the HEMA simulator.
+//
+// Last-writer-wins by strictly increasing op_id: applying messages in any order
+// converges to the same (max_op_id, value, state_hash). Malformed op_id == 0
+// messages are rejected; duplicates/older messages are idempotent no-ops.
+namespace hema.core
+
+@derive(Copy, Eq, Show)
+pub struct ToyDurable {
+    pub max_op_id: u64,
+    pub value: u64,
+    pub state_hash: u64,
+    pub applied_count: u64,
+    pub restart_count: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ToyMessage {
+    pub op_id: u64,
+    pub value: u64,
+}
+
+@derive(Copy)
+pub struct ToyNodeState {
+    pub node_id: u32,
+    pub durable: ToyDurable,
+    pub received_count: u64,
+    pub applied_local_count: u64,
+}
+
+@overflow(wrap)
+fn mix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Canonical state hash derived only from the winning operation.
+pub fn state_hash_for(op_id: u64, value: u64) -> u64 {
+    mix64(op_id ^ mix64(value))
+}
+
+pub fn ToyDurable.empty() -> ToyDurable {
+    ToyDurable {
+        max_op_id: 0u64,
+        value: 0u64,
+        state_hash: 0u64,
+        applied_count: 0u64,
+        restart_count: 0u32,
+    }
+}
+
+/// Apply a message if it is valid and newer than the current max op_id.
+pub fn ToyDurable.apply(mut durable: ToyDurable, msg: ToyMessage) -> bool {
+    if msg.op_id == 0u64 {
+        return false
+    }
+    if msg.op_id <= durable.max_op_id {
+        return false
+    }
+    durable.max_op_id = msg.op_id
+    durable.value = msg.value
+    durable.state_hash = state_hash_for(msg.op_id, msg.value)
+    durable.applied_count = durable.applied_count + 1u64
+    true
+}
+
+/// Convergence check: same winning op, value, and canonical hash.
+pub fn ToyDurable.same_state(a: ToyDurable, b: ToyDurable) -> bool {
+    if a.max_op_id != b.max_op_id {
+        return false
+    }
+    if a.value != b.value {
+        return false
+    }
+    a.state_hash == b.state_hash
+}
+
+pub fn ToyNodeState.new(node_id: u32) -> ToyNodeState {
+    ToyNodeState {
+        node_id: node_id,
+        durable: ToyDurable.empty(),
+        received_count: 0u64,
+        applied_local_count: 0u64,
+    }
+}
+
+/// Handle a client request; return the message to gossip if newly applied.
+pub fn ToyNodeState.on_request(
+    mut node: ToyNodeState,
+    op_id: u64,
+    value: u64,
+) -> Option<ToyMessage> {
+    let msg = ToyMessage { op_id: op_id, value: value }
+    if msg.op_id == 0u64 {
+        return .None
+    }
+    if node.durable.apply(msg) {
+        node.received_count = node.received_count + 1u64
+        node.applied_local_count = node.applied_local_count + 1u64
+        return .Some(msg)
+    }
+    node.received_count = node.received_count + 1u64
+    .None
+}
+
+/// Handle a gossip message from a peer; true if it advanced state.
+pub fn ToyNodeState.on_message(mut node: ToyNodeState, msg: ToyMessage) -> bool {
+    node.received_count = node.received_count + 1u64
+    if node.durable.apply(msg) {
+        node.applied_local_count = node.applied_local_count + 1u64
+        return true
+    }
+    false
+}

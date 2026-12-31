@@ -39,8 +39,10 @@ while IFS= read -r file; do
     fi
 done < <(find src -type f -name '*.blood' ! -name '*_tests.blood' | sort)
 
-# 3. Zero lint findings.
-if ! blood lint; then
+# 3. Zero lint findings (including advice-level items).
+lint_out=$(blood lint 2>&1) || status=1
+printf '%s\n' "$lint_out"
+if ! printf '%s\n' "$lint_out" | grep -q '^ok: 0 lint findings$'; then
     status=1
 fi
 

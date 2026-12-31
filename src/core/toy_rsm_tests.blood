@@ -1,0 +1,50 @@
+namespace hema.core
+
+test "toy durable rejects invalid and stale messages" {
+    let d = ToyDurable.empty()
+    assert !d.apply(ToyMessage { op_id: 0u64, value: 1u64 })
+    assert d.apply(ToyMessage { op_id: 5u64, value: 42u64 })
+    assert d.max_op_id == 5u64
+    assert d.value == 42u64
+    assert d.applied_count == 1u64
+    assert d.state_hash == state_hash_for(5u64, 42u64)
+    assert !d.apply(ToyMessage { op_id: 5u64, value: 43u64 })
+    assert !d.apply(ToyMessage { op_id: 4u64, value: 99u64 })
+    assert d.value == 42u64
+}
+
+test "toy durable converges regardless of arrival order" {
+    let a = ToyDurable.empty()
+    let b = ToyDurable.empty()
+    let m1 = ToyMessage { op_id: 1u64, value: 10u64 }
+    let m2 = ToyMessage { op_id: 2u64, value: 20u64 }
+    assert a.apply(m1)
+    assert a.apply(m2)
+    assert b.apply(m2)
+    assert !b.apply(m1)
+    assert a.same_state(b)
+    assert a.state_hash == b.state_hash
+    assert a.value == 20u64
+}
+
+test "toy node handles requests and gossip messages" {
+    let n = ToyNodeState.new(2u32)
+    assert n.node_id == 2u32
+    let none = n.on_request(0u64, 7u64)
+    assert none is .None
+    if n.on_request(7u64, 77u64) is .Some(msg) {
+        assert msg.op_id == 7u64
+        assert msg.value == 77u64
+    } else {
+        assert false
+    }
+    assert n.durable.max_op_id == 7u64
+    assert n.received_count == 1u64
+    assert n.applied_local_count == 1u64
+    assert n.on_request(7u64, 77u64) is .None
+    assert n.received_count == 2u64
+    assert !n.on_message(ToyMessage { op_id: 6u64, value: 1u64 })
+    assert n.on_message(ToyMessage { op_id: 8u64, value: 88u64 })
+    assert n.durable.max_op_id == 8u64
+    assert n.durable.value == 88u64
+}

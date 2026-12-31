@@ -66,13 +66,13 @@ tigerblood/
 | **W1.2 `u64` I/O & PRNG** | `src/sim/u64_io.blood`; `src/sim/prng.blood` (SplitMix64, `range_u64`, `chance(num, den)`). | Round-trip 0/1/u64.MAX; reject empty/non-digit/overflow; PRNG matches reference vectors; zero floats. | Done (`db428f5a3a`) |
 | **W1.3 EventQueue & Env Boundary** | `src/sim/events.blood` min-heap keyed on `(deliver_tick, seq_id)`; `src/core/env.blood` (`StepContext`, `Outbox`, `SimEvent`, `EventKind`). | Same-tick events pop in exact `seq_id` order; capacity overflow traps; zero growth after init. | Done (`a76d7e8056`) |
 
-### Wave 2 — Faulty Network, Cluster & Validation Target (NEXT)
+### Wave 2 — Faulty Network, Cluster & Validation Target (DONE)
 | Slice | Deliverable | Acceptance Criteria |
 |---|---|---|
 | **W2.1 `PacketSimulator`** | `src/sim/network.blood`: pre-allocated `PACKET_POOL_MAX × PACKET_BYTES_MAX` byte slab + `u32` free-list; bounded per-link in-flight cap; drop, duplicate, reorder/variable delay, symmetric partition matrix; PRNG-driven `send`, `complete_delivery`, link open/close. | 0 leaked slots after drain; unit tests prove drop, duplicate, reorder, and symmetric partition isolation/heal; deterministic replay. |
 | **W2.2 Cluster, Workload & Toy RSM** | `src/sim/cluster.blood` (`NODES_MAX` slots, clean crash/restart); `src/core/toy_rsm.blood` (3-node replicated register/log); `src/sim/workload.blood` (positive + negative space ops). | Crash wipes node RAM/volatile state while preserving durable state; restart recovers; workload emits valid/boundary/retry and invalid/duplicate/crashed-target ops; `src/core/` passes purity gate. |
 
-### Wave 3 — Oracle, Liveness, Determinism Gate & Sweeper
+### Wave 3 — Oracle, Liveness, Determinism Gate & Sweeper (NEXT)
 | Slice | Deliverable | Acceptance Criteria |
 |---|---|---|
 | **W3.1 Online Oracle & Liveness Phase** | `src/sim/checker.blood`: reference oracle checked on every commit/reply; canonical zero-padded state hash; post-chaos heal phase (`HEAL_TICKS_MAX`). | Catches injected safety bug (stale/divergent reply) and injected liveness bug (stuck op after heal); asserts 0 leaked slab slots. |

@@ -1,0 +1,71 @@
+namespace hema.sim
+
+test "cluster starts with all nodes running" {
+    let c = Cluster.new()
+    assert c.len() == hema.core.NODES_MAX.to_u64()
+    assert c.running_count() == hema.core.NODES_MAX.to_u64()
+    assert c.crashed_mask() == 0u32
+    assert c.is_running(0u32)
+    assert !c.is_running(99u32)
+    assert c.node_view(99u32) is .None
+}
+
+test "crash preserves durable state and wipes volatile state" {
+    let c = Cluster.new()
+    if c.on_request(0u32, 10u64, 100u64) is .Some(msg) {
+        assert c.on_message(1u32, msg)
+        assert c.on_message(2u32, msg)
+    } else {
+        assert false
+    }
+    let before = c.node_view(1u32) ?? assert false
+    assert before.state.durable.max_op_id == 10u64
+    assert before.state.received_count == 1u64
+
+    c.crash(1u32)
+    assert !c.is_running(1u32)
+    assert c.running_count() == hema.core.NODES_MAX.to_u64() - 1u64
+    assert (c.crashed_mask() & 2u32) != 0u32
+    let crashed = c.node_view(1u32) ?? assert false
+    assert crashed.status == .Crashed
+    assert crashed.state.durable.max_op_id == 10u64
+    assert crashed.state.durable.value == 100u64
+    assert crashed.state.received_count == 0u64
+    assert crashed.state.applied_local_count == 0u64
+    assert c.on_request(1u32, 11u64, 110u64) is .None
+    assert !c.on_message(1u32, hema.core.ToyMessage { op_id: 11u64, value: 110u64 })
+}
+
+test "restart recovers durable state and increments restart count" {
+    let c = Cluster.new()
+    let _ = c.on_request(0u32, 3u64, 33u64)
+    c.crash(0u32)
+    c.restart(0u32)
+    assert c.is_running(0u32)
+    assert c.crashed_mask() == 0u32
+    let node = c.node_view(0u32) ?? assert false
+    assert node.status == .Running
+    assert node.state.durable.max_op_id == 3u64
+    assert node.state.durable.value == 33u64
+    assert node.state.durable.restart_count == 1u32
+    assert node.state.received_count == 0u64
+    if c.on_request(0u32, 4u64, 44u64) is .Some(msg) {
+        assert msg.op_id == 4u64
+    } else {
+        assert false
+    }
+    let after = c.node_view(0u32) ?? assert false
+    assert after.state.durable.max_op_id == 4u64
+}
+
+test "gossip converges replicas to same state" {
+    let c = Cluster.new()
+    let msg = c.on_request(0u32, 20u64, 200u64) ?? assert false
+    assert c.on_message(1u32, msg)
+    assert c.on_message(2u32, msg)
+    let n0 = c.node_view(0u32) ?? assert false
+    let n1 = c.node_view(1u32) ?? assert false
+    let n2 = c.node_view(2u32) ?? assert false
+    assert n0.state.durable.same_state(n1.state.durable)
+    assert n1.state.durable.same_state(n2.state.durable)
+}

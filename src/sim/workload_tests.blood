@@ -1,0 +1,88 @@
+namespace hema.sim
+
+fn kind_index(kind: RequestKind) -> u64 {
+    match kind {
+        .Valid => 0u64,
+        .Boundary => 1u64,
+        .Retry => 2u64,
+        .InvalidNode => 3u64,
+        .MalformedOpId => 4u64,
+        .CrashedTarget => 5u64,
+    }
+}
+
+test "workload covers positive and negative space" {
+    let gen = WorkloadGen.new(1234u64)
+    let counts: [u32; 6] = [0u32; 6]
+    let node_count = 4u32
+    let crashed_mask = 2u32
+    for i in 0..5000 {
+        let req = gen.next(node_count, crashed_mask)
+        let idx = kind_index(req.kind)
+        counts[idx] = counts[idx] + 1u32
+        match req.kind {
+            .Valid => {
+                assert req.target_node < node_count
+                assert req.op_id > 0u64
+            },
+            .Boundary => {
+                assert req.target_node < node_count
+                assert req.value == 0u64 || req.value == 1u64 || req.value == u64.MAX
+            },
+            .Retry => {
+                assert req.op_id > 0u64
+            },
+            .InvalidNode => {
+                assert req.target_node >= node_count
+            },
+            .MalformedOpId => {
+                assert req.op_id == 0u64
+                assert req.target_node < node_count
+            },
+            .CrashedTarget => {
+                assert req.target_node == 1u32
+                assert req.target_node < node_count
+            },
+        }
+    }
+    assert gen.generated() == 5000u64
+    assert counts[0u64] > 0u32
+    assert counts[1u64] > 0u32
+    assert counts[2u64] > 0u32
+    assert counts[3u64] > 0u32
+    assert counts[4u64] > 0u32
+    assert counts[5u64] > 0u32
+}
+
+test "same seed produces identical workload sequence" {
+    let a = WorkloadGen.new(77u64)
+    let b = WorkloadGen.new(77u64)
+    for i in 0..200 {
+        let ra = a.next(3u32, 4u32)
+        let rb = b.next(3u32, 4u32)
+        assert ra.kind == rb.kind
+        assert ra.target_node == rb.target_node
+        assert ra.op_id == rb.op_id
+        assert ra.value == rb.value
+    }
+}
+
+test "retry reuses previous request when available" {
+    let gen = WorkloadGen.new(9u64)
+    let mut_found = false
+    let prev_op: u64 = 0u64
+    for i in 0..500 {
+        let req = gen.next(3u32, 0u32)
+        if req.kind == .Retry {
+            assert req.op_id > 0u64
+            if prev_op != 0u64 {
+                assert req.op_id == prev_op
+            }
+            mut_found = true
+        }
+        if req.kind == .Valid || req.kind == .Boundary {
+            prev_op = req.op_id
+        }
+    }
+    assert mut_found
+}

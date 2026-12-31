@@ -1,0 +1,149 @@
+// Cluster lifecycle for HEMA: fixed node slots with clean crash/restart.
+//
+// A clean crash wipes RAM/volatile state (received counters) and preserves the
+// durable state. Restart resumes from durable state and increments the durable
+// restart counter.
+namespace hema.sim
+
+@derive(Copy, Eq, Show)
+pub enum NodeStatus {
+    Running,
+    Crashed,
+}
+
+pub struct NodeSlot {
+    pub node_id: u32,
+    pub status: NodeStatus,
+    pub state: hema.core.ToyNodeState,
+}
+
+pub struct Cluster {
+    nodes: Vec<NodeSlot>,
+}
+
+pub fn Cluster.new() -> Cluster {
+    let nodes = Vec.with_capacity<NodeSlot>(hema.core.NODES_MAX.to_u64())
+    let i: u32 = 0u32
+    while i < hema.core.NODES_MAX {
+        nodes.push(NodeSlot {
+            node_id: i,
+            status: .Running,
+            state: hema.core.ToyNodeState.new(i),
+        })
+        i = i + 1u32
+    }
+    Cluster { nodes: nodes }
+}
+
+pub fn Cluster.len(cluster: Cluster) -> u64 {
+    cluster.nodes.len()
+}
+
+pub fn Cluster.is_running(cluster: Cluster, node_id: u32) -> bool {
+    if node_id >= cluster.nodes.len().to_u32() {
+        return false
+    }
+    let node = cluster.nodes.get_view(node_id.to_u64()) ?? assert false
+    node.status == .Running
+}
+
+pub fn Cluster.running_count(cluster: Cluster) -> u64 {
+    let count: u64 = 0u64
+    for node in cluster.nodes {
+        if node.status == .Running {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Bitmask of crashed node ids (bit i set when node i is crashed).
+pub fn Cluster.crashed_mask(cluster: Cluster) -> u32 {
+    let mask: u32 = 0u32
+    let i: u64 = 0u64
+    while i < cluster.nodes.len() {
+        let node = cluster.nodes.get_view(i) ?? assert false
+        if node.status == .Crashed {
+            mask = mask | (1u32 << i.to_u32())
+        }
+        i = i + 1u64
+    }
+    mask
+}
+
+pub fn Cluster.node_view(cluster: Cluster, node_id: u32) -> Option<view NodeSlot> {
+    if node_id >= cluster.nodes.len().to_u32() {
+        return .None
+    }
+    cluster.nodes.get_view(node_id.to_u64())
+}
+
+/// Clean crash: wipes volatile state, preserves durable state.
+pub fn Cluster.crash(mut cluster: Cluster, node_id: u32) {
+    assert node_id < hema.core.NODES_MAX
+    let id = node_id.to_u64()
+    let slot = cluster.nodes.slice_mut(id, id + 1u64)
+    assert slot[0].status == .Running
+    let durable = slot[0].state.durable
+    slot[0].status = .Crashed
+    slot[0].state = hema.core.ToyNodeState {
+        node_id: node_id,
+        durable: durable,
+        received_count: 0u64,
+        applied_local_count: 0u64,
+    }
+}
+
+/// Restart a crashed node from durable state; increments restart_count.
+pub fn Cluster.restart(mut cluster: Cluster, node_id: u32) {
+    assert node_id < hema.core.NODES_MAX
+    let id = node_id.to_u64()
+    let slot = cluster.nodes.slice_mut(id, id + 1u64)
+    assert slot[0].status == .Crashed
+    let durable = slot[0].state.durable
+    let restarts = durable.restart_count + 1u32
+    slot[0].status = .Running
+    slot[0].state = hema.core.ToyNodeState {
+        node_id: node_id,
+        durable: hema.core.ToyDurable {
+            max_op_id: durable.max_op_id,
+            value: durable.value,
+            state_hash: durable.state_hash,
+            applied_count: durable.applied_count,
+            restart_count: restarts,
+        },
+        received_count: 0u64,
+        applied_local_count: 0u64,
+    }
+}
+
+/// Apply a client request on a running node; None if crashed or invalid.
+pub fn Cluster.on_request(
+    mut cluster: Cluster,
+    node_id: u32,
+    op_id: u64,
+    value: u64,
+) -> Option<hema.core.ToyMessage> {
+    assert node_id < hema.core.NODES_MAX
+    let id = node_id.to_u64()
+    let slot = cluster.nodes.slice_mut(id, id + 1u64)
+    if slot[0].status == .Crashed {
+        return .None
+    }
+    slot[0].state.on_request(op_id, value)
+}
+
+/// Deliver a gossip message to a running node; false if crashed or stale.
+pub fn Cluster.on_message(
+    mut cluster: Cluster,
+    node_id: u32,
+    msg: hema.core.ToyMessage,
+) -> bool {
+    assert node_id < hema.core.NODES_MAX
+    let id = node_id.to_u64()
+    let slot = cluster.nodes.slice_mut(id, id + 1u64)
+    if slot[0].status == .Crashed {
+        return false
+    }
+    slot[0].state.on_message(msg)
+}
