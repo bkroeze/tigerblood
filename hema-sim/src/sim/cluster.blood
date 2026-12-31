@@ -3,7 +3,7 @@
 // A clean crash wipes RAM/volatile state (received counters) and preserves the
 // durable state. Restart resumes from durable state and increments the durable
 // restart counter.
-namespace hema.sim
+namespace hema_sim.sim
 
 @derive(Copy, Eq, Show)
 pub enum NodeStatus {
@@ -14,7 +14,7 @@ pub enum NodeStatus {
 pub struct NodeSlot {
     pub node_id: u32,
     pub status: NodeStatus,
-    pub state: hema.core.ToyNodeState,
+    pub state: hema_sim.core.ToyNodeState,
 }
 
 pub struct Cluster {
@@ -28,7 +28,7 @@ pub fn Cluster.new() -> Cluster {
         nodes.push(NodeSlot {
             node_id: i,
             status: .Running,
-            state: hema.core.ToyNodeState.new(i),
+            state: hema_sim.core.ToyNodeState.new(i),
         })
         i = i + 1u32
     }
@@ -86,7 +86,7 @@ pub fn Cluster.crash(mut cluster: Cluster, node_id: u32) {
     assert slot[0].status == .Running
     let durable = slot[0].state.durable
     slot[0].status = .Crashed
-    slot[0].state = hema.core.ToyNodeState {
+    slot[0].state = hema_sim.core.ToyNodeState {
         node_id: node_id,
         durable: durable,
         received_count: 0u64,
@@ -103,9 +103,9 @@ pub fn Cluster.restart(mut cluster: Cluster, node_id: u32) {
     let durable = slot[0].state.durable
     let restarts = durable.restart_count + 1u32
     slot[0].status = .Running
-    slot[0].state = hema.core.ToyNodeState {
+    slot[0].state = hema_sim.core.ToyNodeState {
         node_id: node_id,
-        durable: hema.core.ToyDurable {
+        durable: hema_sim.core.ToyDurable {
             max_op_id: durable.max_op_id,
             value: durable.value,
             state_hash: durable.state_hash,
@@ -123,7 +123,7 @@ pub fn Cluster.on_request(
     node_id: u32,
     op_id: u64,
     value: u64,
-) -> Option<hema.core.ToyMessage> {
+) -> Option<hema_sim.core.ToyMessage> {
     assert node_id < hema.core.NODES_MAX
     let id = node_id.to_u64()
     let slot = cluster.nodes.slice_mut(id, id + 1u64)
@@ -137,7 +137,7 @@ pub fn Cluster.on_request(
 pub fn Cluster.on_message(
     mut cluster: Cluster,
     node_id: u32,
-    msg: hema.core.ToyMessage,
+    msg: hema_sim.core.ToyMessage,
 ) -> bool {
     assert node_id < hema.core.NODES_MAX
     let id = node_id.to_u64()

@@ -1,0 +1,8 @@
+Package {
+    name: "hema_sim"
+    version: "0.1.0"
+    entry: "hema_sim.sim.main"
+    deps: [
+        Dep { name: "hema", source: .Path { path: "../hema" }, caps: [] }
+    ]
+}

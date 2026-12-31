@@ -2,7 +2,7 @@
 //
 // Covers positive space (valid, boundary values, idempotent retries) and
 // negative space (invalid target nodes, malformed op_id == 0, crashed targets).
-namespace hema.sim
+namespace hema_sim.sim
 
 @derive(Copy, Eq, Show)
 pub enum RequestKind {
@@ -25,7 +25,7 @@ pub struct WorkloadRequest {
 
 @derive(Copy)
 pub struct WorkloadGen {
-    prng: Prng,
+    prng: hema.sim.Prng,
     next_op_id: u64,
     next_client: u32,
     last_op_id: u64,
@@ -36,7 +36,7 @@ pub struct WorkloadGen {
 
 pub fn WorkloadGen.new(seed: u64) -> WorkloadGen {
     WorkloadGen {
-        prng: Prng.new(seed),
+        prng: hema.sim.Prng.new(seed),
         next_op_id: 1u64,
         next_client: 0u32,
         last_op_id: 0u64,

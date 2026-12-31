@@ -1,4 +1,4 @@
-namespace hema.sim
+namespace hema_sim.sim
 
 test "simulation converges with faults for fixed seed" {
     let s1 = run(7u64, 60u64)?

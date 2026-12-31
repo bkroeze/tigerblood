@@ -1,4 +1,4 @@
-namespace hema.core
+namespace hema_sim.core
 
 test "toy durable rejects invalid and stale messages" {
     let d = ToyDurable.empty()

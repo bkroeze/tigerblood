@@ -3,7 +3,7 @@
 // Last-writer-wins by strictly increasing op_id: applying messages in any order
 // converges to the same (max_op_id, value, state_hash). Malformed op_id == 0
 // messages are rejected; duplicates/older messages are idempotent no-ops.
-namespace hema.core
+namespace hema_sim.core
 
 @derive(Copy, Eq, Show)
 pub struct ToyDurable {

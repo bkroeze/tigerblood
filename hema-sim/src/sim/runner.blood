@@ -1,5 +1,5 @@
 // Deterministic simulation runner for HEMA: chaos phase + heal phase.
-namespace hema.sim
+namespace hema_sim.sim
 
 pub const TICKS_MAX_DEFAULT: u64 = 120
 pub const HEAL_TICKS_MAX: u64 = 64
@@ -26,8 +26,8 @@ pub struct SimSummary {
     pub valid_accepted: u64,
 }
 
-fn chaos_network_config() -> NetworkConfig {
-    NetworkConfig {
+fn chaos_network_config() -> hema.sim.NetworkConfig {
+    hema.sim.NetworkConfig {
         drop_num: 1u32,
         drop_den: 8u32,
         duplicate_num: 1u32,
@@ -51,7 +51,7 @@ fn should_call_node(kind: RequestKind) -> bool {
     }
 }
 
-fn encode_message(msg: hema.core.ToyMessage) -> [u8; 16] {
+fn encode_message(msg: hema_sim.core.ToyMessage) -> [u8; 16] {
     let buf: [u8; 16] = [0u8; 16]
     let i: u64 = 0u64
     while i < 8u64 {
@@ -63,7 +63,7 @@ fn encode_message(msg: hema.core.ToyMessage) -> [u8; 16] {
     buf
 }
 
-fn decode_message(bytes: [u8]) -> Option<hema.core.ToyMessage> {
+fn decode_message(bytes: [u8]) -> Option<hema_sim.core.ToyMessage> {
     if bytes.len() != 16u64 {
         return .None
     }
@@ -75,16 +75,16 @@ fn decode_message(bytes: [u8]) -> Option<hema.core.ToyMessage> {
         value = (value << 8u64) | bytes[i + 8u64].to_u64()
         i = i + 1u64
     }
-    .Some(hema.core.ToyMessage { op_id: op_id, value: value })
+    .Some(hema_sim.core.ToyMessage { op_id: op_id, value: value })
 }
 
 fn gossip(
-    mut network: PacketSimulator,
-    mut events: EventQueue,
-    mut prng: Prng,
+    mut network: hema.sim.PacketSimulator,
+    mut events: hema.sim.EventQueue,
+    mut prng: hema.sim.Prng,
     tick: u64,
     from: u32,
-    msg: hema.core.ToyMessage,
+    msg: hema_sim.core.ToyMessage,
 ) {
     let buf = encode_message(msg)
     let to: u32 = 0u32
@@ -98,9 +98,9 @@ fn gossip(
 
 fn deliver_due(
     mut cluster: Cluster,
-    mut network: PacketSimulator,
-    mut events: EventQueue,
-    mut prng: Prng,
+    mut network: hema.sim.PacketSimulator,
+    mut events: hema.sim.EventQueue,
+    mut prng: hema.sim.Prng,
     tick: u64,
 ) -> u64 {
     let processed: u64 = 0u64
@@ -128,16 +128,16 @@ fn deliver_due(
 
 fn process_request(
     mut cluster: Cluster,
-    mut network: PacketSimulator,
-    mut events: EventQueue,
-    mut prng: Prng,
+    mut network: hema.sim.PacketSimulator,
+    mut events: hema.sim.EventQueue,
+    mut prng: hema.sim.Prng,
     mut oracle: Oracle,
     tick: u64,
     req: WorkloadRequest,
 ) -> Result<(), CheckViolation> {
     let target_valid = req.target_node < hema.core.NODES_MAX
     let node_running = target_valid && cluster.is_running(req.target_node)
-    let reply: Option<hema.core.ToyMessage> = if node_running && should_call_node(req.kind) {
+    let reply: Option<hema_sim.core.ToyMessage> = if node_running && should_call_node(req.kind) {
         cluster.on_request(req.target_node, req.op_id, req.value)
     } else {
         .None
@@ -153,8 +153,8 @@ fn process_request(
 
 fn inject_chaos(
     mut cluster: Cluster,
-    mut network: PacketSimulator,
-    mut prng: Prng,
+    mut network: hema.sim.PacketSimulator,
+    mut prng: hema.sim.Prng,
 ) {
     // Random partition open/close.
     if prng.chance(1u32, 20u32) {
@@ -190,9 +190,9 @@ fn inject_chaos(
 
 fn anti_entropy(
     mut cluster: Cluster,
-    mut network: PacketSimulator,
-    mut events: EventQueue,
-    mut prng: Prng,
+    mut network: hema.sim.PacketSimulator,
+    mut events: hema.sim.EventQueue,
+    mut prng: hema.sim.Prng,
     tick: u64,
 ) {
     let out = hema.core.Outbox.new()
@@ -218,7 +218,7 @@ fn anti_entropy(
         while idx < out.len() {
             if out.get_view(idx) is .Some(ev) {
                 let node = cluster.node_view(ev.from_node) ?? assert false
-                let msg = hema.core.ToyMessage {
+                let msg = hema_sim.core.ToyMessage {
                     op_id: ev.arg,
                     value: node.state.durable.value,
                 }
@@ -241,10 +241,10 @@ pub fn run_with_injection(
     injection: Injection,
 ) -> Result<SimSummary, SimFailure> {
     hema.core.verify_static_invariants()
-    let prng = Prng.new(seed ^ 0xD1B54A32D192ED03u64)
+    let prng = hema.sim.Prng.new(seed ^ 0xD1B54A32D192ED03u64)
     let workload = WorkloadGen.new(seed ^ 0x94D049BB133111EBu64)
-    let events = EventQueue.new()
-    let network = PacketSimulator.new(chaos_network_config())
+    let events = hema.sim.EventQueue.new()
+    let network = hema.sim.PacketSimulator.new(chaos_network_config())
     let cluster = Cluster.new()
     let oracle = Oracle.new()
     let tick: u64 = 0u64

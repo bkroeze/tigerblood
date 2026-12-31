@@ -1,15 +1,15 @@
 // HEMA DST v1 CLI entry point.
 //
 // Flags: --seed <u64>, --ticks-max <u64>, --verify-determinism
-namespace hema.sim
+namespace hema_sim.sim
 
 const USAGE: str = "usage: hema-sim [--seed N] [--ticks-max N] [--verify-determinism]"
 
 fn print_failure(seed: u64, f: SimFailure) needs { std.sys.Stdio } {
     let msg: str = "FAIL seed="
-    msg.push(format_u64(seed))
+    msg.push(hema.sim.format_u64(seed))
     msg.push(" tick=")
-    msg.push(format_u64(f.tick))
+    msg.push(hema.sim.format_u64(f.tick))
     msg.push(" violation=")
     msg.push(std.text.show(f.violation))
     std.sys.Stdio.eprintln(msg)
@@ -17,13 +17,13 @@ fn print_failure(seed: u64, f: SimFailure) needs { std.sys.Stdio } {
 
 fn print_summary(s: SimSummary) needs { std.sys.Stdio } {
     let msg: str = "OK seed="
-    msg.push(format_u64(s.seed))
+    msg.push(hema.sim.format_u64(s.seed))
     msg.push(" hash=")
-    msg.push(format_u64(s.final_hash))
+    msg.push(hema.sim.format_u64(s.final_hash))
     msg.push(" ticks=")
-    msg.push(format_u64(s.ticks))
+    msg.push(hema.sim.format_u64(s.ticks))
     msg.push(" events=")
-    msg.push(format_u64(s.events_processed))
+    msg.push(hema.sim.format_u64(s.events_processed))
     std.sys.Stdio.eprintln(msg)
 }
 
@@ -41,7 +41,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln(USAGE)
                     return 2u8
                 }
-                match parse_u64(args[i + 1u64]) {
+                match hema.sim.parse_u64(args[i + 1u64]) {
                     .Ok(v) => {
                         seed = v
                         i = i + 2u64
@@ -56,7 +56,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln(USAGE)
                     return 2u8
                 }
-                match parse_u64(args[i + 1u64]) {
+                match hema.sim.parse_u64(args[i + 1u64]) {
                     .Ok(v) => {
                         ticks = v
                         i = i + 2u64

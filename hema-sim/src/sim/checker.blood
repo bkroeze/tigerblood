@@ -1,5 +1,5 @@
 // Online safety oracle, convergence checks, leak checks, and heal helpers.
-namespace hema.sim
+namespace hema_sim.sim
 
 @derive(Copy, Eq, Show)
 pub enum CheckViolation {
@@ -30,7 +30,7 @@ pub struct CheckReport {
 
 /// Reference model for the toy register state machine.
 pub struct Oracle {
-    pub expected: hema.core.ToyDurable,
+    pub expected: hema_sim.core.ToyDurable,
     pub requests_checked: u64,
     pub valid_accepted: u64,
     pub valid_dropped: u64,
@@ -40,7 +40,7 @@ pub struct Oracle {
 
 pub fn Oracle.new() -> Oracle {
     Oracle {
-        expected: hema.core.ToyDurable.empty(),
+        expected: hema_sim.core.ToyDurable.empty(),
         requests_checked: 0u64,
         valid_accepted: 0u64,
         valid_dropped: 0u64,
@@ -57,7 +57,7 @@ pub fn Oracle.observe(
     mut oracle: Oracle,
     req: WorkloadRequest,
     node_running: bool,
-    reply: Option<hema.core.ToyMessage>,
+    reply: Option<hema_sim.core.ToyMessage>,
 ) -> Result<(), CheckViolation> {
     oracle.requests_checked = oracle.requests_checked + 1u64
     match req.kind {
@@ -118,7 +118,7 @@ fn Oracle.observe_valid(
     mut oracle: Oracle,
     req: WorkloadRequest,
     node_running: bool,
-    reply: Option<hema.core.ToyMessage>,
+    reply: Option<hema_sim.core.ToyMessage>,
 ) -> Result<(), CheckViolation> {
     if !node_running {
         if reply is .Some(_) {
@@ -152,7 +152,7 @@ fn Oracle.observe_valid(
 /// Verify all nodes are running and share the expected winning state.
 pub fn verify_convergence(
     cluster: Cluster,
-    expected: hema.core.ToyDurable,
+    expected: hema_sim.core.ToyDurable,
 ) -> Result<u64, CheckViolation> {
     let i: u64 = 0u64
     while i < cluster.len() {
@@ -173,8 +173,8 @@ pub fn verify_convergence(
 
 /// Verify no packet slots or events leaked after the heal phase.
 pub fn verify_no_leaks(
-    network: PacketSimulator,
-    events: EventQueue,
+    network: hema.sim.PacketSimulator,
+    events: hema.sim.EventQueue,
 ) -> Result<(), CheckViolation> {
     if network.free_count() != hema.core.PACKET_POOL_MAX.to_u64() {
         return .Err(.LeakedResource)
@@ -197,8 +197,8 @@ pub fn verify_no_leaks(
 }
 
 /// Disable faults, heal all partitions, and restart all crashed nodes.
-pub fn heal(mut network: PacketSimulator, mut cluster: Cluster) {
-    network.set_config(NetworkConfig.none())
+pub fn heal(mut network: hema.sim.PacketSimulator, mut cluster: Cluster) {
+    network.set_config(hema.sim.NetworkConfig.none())
     let a: u32 = 0u32
     while a < hema.core.NODES_MAX {
         let b: u32 = 0u32
@@ -222,8 +222,8 @@ pub fn heal(mut network: PacketSimulator, mut cluster: Cluster) {
 /// Build a report after final verification succeeds.
 pub fn build_report(
     oracle: Oracle,
-    network: PacketSimulator,
-    events: EventQueue,
+    network: hema.sim.PacketSimulator,
+    events: hema.sim.EventQueue,
     final_hash: u64,
 ) -> CheckReport {
     CheckReport {

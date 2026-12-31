@@ -1,4 +1,4 @@
-namespace hema.sim
+namespace hema_sim.sim
 
 fn kind_index(kind: RequestKind) -> u64 {
     match kind {

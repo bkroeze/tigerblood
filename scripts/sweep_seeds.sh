@@ -17,7 +17,7 @@ export TICKS
 
 if [ "${SKIP_BUILD:-0}" != "1" ] || [ ! -x "$BIN" ]; then
     mkdir -p "$(dirname "$BIN")"
-    blood build hema.sim.main -o "$BIN" >/dev/null
+    blood build hema_sim.sim.main -o "$BIN" >/dev/null
 fi
 
 if [ -f "$REGRESSION" ]; then

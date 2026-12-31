@@ -1,0 +1,4 @@
+Workspace {
+    members: ["hema", "hema-sim"]
+    toolchain: "0.0.28"
+}

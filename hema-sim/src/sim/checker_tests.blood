@@ -1,4 +1,4 @@
-namespace hema.sim
+namespace hema_sim.sim
 
 fn valid_req(op_id: u64, value: u64) -> WorkloadRequest {
     WorkloadRequest {
@@ -13,7 +13,7 @@ fn valid_req(op_id: u64, value: u64) -> WorkloadRequest {
 test "oracle accepts valid reply and rejects divergent reply" {
     let o = Oracle.new()
     let req = valid_req(5u64, 100u64)
-    let good = hema.core.ToyMessage { op_id: 5u64, value: 100u64 }
+    let good = hema_sim.core.ToyMessage { op_id: 5u64, value: 100u64 }
     if o.observe(req, true, .Some(good)) is .Ok(()) {
         assert o.expected.max_op_id == 5u64
         assert o.expected.value == 100u64
@@ -21,13 +21,13 @@ test "oracle accepts valid reply and rejects divergent reply" {
     } else {
         assert false
     }
-    let stale = hema.core.ToyMessage { op_id: 4u64, value: 100u64 }
+    let stale = hema_sim.core.ToyMessage { op_id: 4u64, value: 100u64 }
     if o.observe(valid_req(6u64, 101u64), true, .Some(stale)) is .Err(.DivergentReply) {
         assert true
     } else {
         assert false
     }
-    let wrong_value = hema.core.ToyMessage { op_id: 6u64, value: 999u64 }
+    let wrong_value = hema_sim.core.ToyMessage { op_id: 6u64, value: 999u64 }
     if o.observe(valid_req(6u64, 101u64), true, .Some(wrong_value)) is .Err(.DivergentReply) {
         assert true
     } else {
@@ -49,7 +49,7 @@ test "oracle flags missing reply and unexpected accept" {
         op_id: 0u64,
         value: 1u64,
     }
-    if o.observe(malformed, true, .Some(hema.core.ToyMessage { op_id: 0u64, value: 1u64 })) is .Err(.UnexpectedAccept) {
+    if o.observe(malformed, true, .Some(hema_sim.core.ToyMessage { op_id: 0u64, value: 1u64 })) is .Err(.UnexpectedAccept) {
         assert true
     } else {
         assert false
@@ -87,8 +87,8 @@ test "oracle flags missing reply and unexpected accept" {
 
 test "convergence detects stuck operation and replica divergence" {
     let c = Cluster.new()
-    let expected = hema.core.ToyDurable.empty()
-    let msg = hema.core.ToyMessage { op_id: 7u64, value: 70u64 }
+    let expected = hema_sim.core.ToyDurable.empty()
+    let msg = hema_sim.core.ToyMessage { op_id: 7u64, value: 70u64 }
     if expected.apply(msg) {
         // Nodes are still empty: expected is ahead -> stuck operation.
         if verify_convergence(c, expected) is .Err(.StuckOperation) {
@@ -113,11 +113,11 @@ test "convergence detects stuck operation and replica divergence" {
     } else {
         assert false
     }
-    let wrong = hema.core.ToyMessage { op_id: 8u64, value: 999u64 }
-    let good8 = hema.core.ToyMessage { op_id: 8u64, value: 80u64 }
+    let wrong = hema_sim.core.ToyMessage { op_id: 8u64, value: 999u64 }
+    let good8 = hema_sim.core.ToyMessage { op_id: 8u64, value: 80u64 }
     let _ = c.on_message(0u32, good8)
     let _ = c.on_request(1u32, 8u64, 999u64)
-    let expected8 = hema.core.ToyDurable.empty()
+    let expected8 = hema_sim.core.ToyDurable.empty()
     let _ = expected.apply(good8)
     if verify_convergence(c, expected) is .Err(.ReplicaDivergence) {
         assert true
@@ -129,7 +129,7 @@ test "convergence detects stuck operation and replica divergence" {
 }
 
 test "heal opens partitions, disables faults, restarts crashed nodes" {
-    let network = PacketSimulator.new(NetworkConfig {
+    let network = hema.sim.PacketSimulator.new(hema.sim.NetworkConfig {
         drop_num: 1u32,
         drop_den: 1u32,
         duplicate_num: 0u32,
@@ -147,17 +147,17 @@ test "heal opens partitions, disables faults, restarts crashed nodes" {
     assert network.link_is_open(0u32, 1u32)
     assert network.link_is_open(1u32, 0u32)
     assert cluster.is_running(2u32)
-    let prng = Prng.new(1u64)
-    let events = EventQueue.new()
+    let prng = hema.sim.Prng.new(1u64)
+    let events = hema.sim.EventQueue.new()
     let payload: [u8] = "ok"
     assert network.send(mut prng, mut events, 0u64, 0u32, 1u32, payload)
 }
 
 test "leak check catches outstanding packet slots and events" {
-    let network = PacketSimulator.new(NetworkConfig.none())
-    let events = EventQueue.new()
+    let network = hema.sim.PacketSimulator.new(hema.sim.NetworkConfig.none())
+    let events = hema.sim.EventQueue.new()
     assert verify_no_leaks(network, events) is .Ok(())
-    let prng = Prng.new(5u64)
+    let prng = hema.sim.Prng.new(5u64)
     let payload: [u8] = "leak"
     assert network.send(mut prng, mut events, 0u64, 0u32, 1u32, payload)
     if verify_no_leaks(network, events) is .Err(.LeakedResource) {
