@@ -1,54 +1,52 @@
-# TigerStyle Mapping: Original (Zig) → Go → Blood
+# TigerStyle Mapping: Original (Zig) → Go → Blood 0.0.28
 
-This reference maps TigerBeetle's original `TIGER_STYLE.md` (Zig) and its Go adaptations (Predixus `Go-Tiger-Style`, Qompass `Tiger Style for Go`) onto **Blood** (`jkindrix/blood`), explicitly accounting for language differences and current Blood compiler limitations (as of `KNOWN_LIMITATIONS.md`, 2026-12).
+This reference maps TigerBeetle's original `TIGER_STYLE.md` (Zig) and Go adaptations ([Predixus Go-Tiger-Style](https://github.com/Predixus/Go-Tiger-Style), [Qompass Go Tiger Style](https://qompass.ai/standards/go)) onto **Blood 0.0.28** (`anomalyco/blood`), the installed toolchain this repo targets.
+
+> Earlier project notes referenced `jkindrix/blood` and its `GAP-*` list. Those details do not describe the installed Blood 0.0.28 compiler and have been superseded by the rows below.
 
 ---
 
 ## Side-by-Side Comparison
 
-| Dimension | Original TigerStyle (Zig) | Go TigerStyle (Predixus / Qompass) | Blood TigerStyle (HEMA) |
+| Dimension | Original TigerStyle (Zig) | Go TigerStyle (Predixus / Qompass) | Blood 0.0.28 TigerStyle (HEMA) |
 |---|---|---|---|
-| **Priority Order** | Safety > Performance > DX | Safety > Performance > DX | Safety > Performance > DX (matches Blood's `Correctness > Safety > Predictability > Performance > Ergonomics`) |
-| **Memory Model** | Manual; **all memory statically allocated at startup**, zero alloc/free after init | Tracing GC; pre-size `make([]T, 0, cap)` / `make(map, cap)`, fixed `sync.Pool`, watch subslice backing-array retention | No GC; **generational references + scoped `region {}`**. Pre-allocate fixed slabs/buffers at startup; use `region {}` only for deterministic phase-scoped scratch |
-| **Assertions** | **Always ON in production** (`Debug`/`ReleaseSafe`); ≥2/fn; paired; `comptime assert` | No built-in `assert`; Predixus uses `//go:build debug` (stripped in prod!), Qompass uses `panic` for contract bugs | **Always ON in production** via `assert!`/`panic` (no `catch_panic`). Startup `verify_static_invariants()` substitutes for missing `comptime assert` |
-| **Error Handling** | Zig error unions `!T`, handle all errors | `(value, error)` + `%w` + `errors.Is`/`As`; handle `Close` errors; watch typed-nil `error` | `Result<T, E>` for local fallible ops; typed `effect Error<E>` at handler boundaries; exhaustive `match` |
-| **Resource Lifetime** | Explicit `init`/`deinit`, `defer` grouped by newlines | `defer` after error check; never `defer` in loops; `os.Exit` skips `defer` | Explicit pool slot release / `init`+`reset` (battle-tested); **`linear` types & `region {}` opt-in** (untested at 100K-line scale in selfhost) |
-| **Dependency Injection / Abstraction** | `comptime` type parameters (`Storage`, `Time`, `MessageBus`); minimal abstractions | Narrow consumer-side interfaces; options structs | **Explicit `&mut Env` / `Outbox` structs first** (100% selfhost-safe, no `GAP-15`); algebraic effects opt-in once validated |
-| **Concurrency** | **Single-threaded event loop**, io_uring completion callbacks, zero locks | Bounded goroutine worker pools, `context.Context` first, sender closes channel once, `go test -race` | **Single-threaded tick-driven event loop** (Blood has no mutexes, channels, atomics, or M:N scheduler — a natural fit for TigerBeetle's model) |
-| **Suspension / Atomicity** | Run-to-completion without suspending so preconditions stay valid | Goroutines can preempt anywhere; protect shared state with mutex/confinement | Single-shot `setjmp`/`longjmp` handlers do **not** suspend stacks — enforces run-to-completion automatically |
-| **Indexing & Aliasing** | Explicit slices/pointers; >16B by `*const`; in-place init via `*LargeStruct` | Slices alias backing arrays; document ownership across channels | **Never rely on `&vec[i]` aliasing (`GAP-19` copies element)!** Address pool items by `u32` index; in-place init via `&mut Target` |
-| **Integers & Overflow** | Explicit `u8`..`u128`, avoid `usize`; explicit `@divExact`/`@divFloor` | Avoid assuming 64-bit `int`; check overflow before `make`/casts; `time.Duration` | Explicit `u8`..`u64`/`i8`..`i64`; avoid `usize` in state/wire formats; check `remaining >= need`; explicit `div_exact`/`div_floor`/`div_ceil` |
-| **Determinism** | Zero wall-clock/OS-RNG in core; zeroed padding; deterministic state hashes | Sort map keys; inject clock/RNG; sequence numbers instead of goroutine order | Isolate `Clock`/`Random`/`Storage`/`Network` as effects; never depend on `HashMap` iteration order; zero padding; no floats in state/sim |
-| **Naming & Formatting** | `snake_case`, units last (`latency_ms_max`), 4 spaces, ≤100 cols, ≤70 lines, `zig fmt` | `MixedCaps`, units last (`payloadSizeBytes`), `gofmt` tabs, ≤~70 lines | `snake_case`, units last (`latency_ms_max`), `.` separator (not `::`), 4 spaces, ≤100 cols, ≤70 lines (manual — no `blood fmt` yet) |
-| **Trust Boundaries** | `@ptrCast`, syscalls, alignment | `unsafe`, cgo, reflection, `exec`, `os.OpenRoot` | `@unsafe`, C FFI `bridge` blocks (untracked by generation registry) |
-| **Testing Strategy** | Unit + VOPR deterministic simulation + fuzzing | Table tests + `testing.F` property fuzzing + `-race` | Unit tests + **VOPR-style DST engine** (seed replay + fault injection + online checkers + determinism double-run) |
+| **Priority Order** | Safety > Performance > DX | Safety > Performance > DX | Safety > Performance > DX |
+| **Memory Model** | Manual; all memory statically allocated at startup | Tracing GC; pre-size slices/maps, fixed pools, watch backing-array aliasing | Ownership with origins (no lifetime syntax, no GC, no hidden RC). Params borrow; `mut`/`move` explicit at call sites; views vs owners; `linear` types + `defer`/`errdefer`; `std.mem.Arena` in `provide` blocks. Pre-allocate fixed slabs with `Vec.with_capacity` for hot paths/simulators |
+| **Assertions** | Always ON in production (`Debug`/`ReleaseSafe`); ≥2/fn; paired; `comptime assert` | No built-in `assert`; Predixus strips via `//go:build debug`; Qompass uses `panic` for contract bugs | `assert` traps in production (`assertion_failed`); no release stripping; startup `verify_static_invariants()` substitutes for compile-time asserts; `@budget` traps bound hot paths |
+| **Error Handling** | Zig error unions `!T`; handle all errors | `(value, error)` + `%w` + `errors.Is`/`As` | Typed `fails { E }` rows, `fail`, `?`, `??`, `try { } catch { }`, `Option`/`Result` prelude; exhaustively handle every branch; never swallow catch-alls |
+| **Resource Lifetime** | Explicit `init`/`deinit`; `defer` | `defer` after error check; never in loops; `os.Exit` skips defer | `linear` values consumed once (`linear_not_consumed`), `defer`/`errdefer` unwind reverse; `std.mem.Arena` scoped by `provide`; `TempDir` linear in tests |
+| **Abstraction / DI** | `comptime` params for `Storage`, `Time`, `MessageBus` | Narrow consumer interfaces; options structs | Concrete `&mut` structs for core/sim (`StepContext`, `Outbox`, `EventQueue`); host capabilities as `needs { std.sys.* }` services bound by `provide { ... }` at roots; `layer` composition for wrapping |
+| **Concurrency** | Single-threaded event loop, completion callbacks, zero locks | Bounded goroutine pools, `context.Context`, channels, `-race` | `std.tasks`/`PoolTasks`/channels/Mutex/atomics exist, but HEMA simulation stays **single-threaded, tick-driven** (deterministic, zero locks) |
+| **Testing / Fuzzing** | Unit + VOPR deterministic simulation + fuzzing | Table tests + `testing.F` + `-race` | `test` blocks, sibling `*_tests.blood`, `test (seed: u64, mut t: std.Tape)`, `blood test --seeds/--fuzz/--replay/--trace`, `provide { std.sys.MemFs }`, `Clock.Fixed`, `Random.Fixed`, `Stdio.Capture`; optional `verify` package (`verify.property`, `verify.Model`, `verify.simulate`) for model/property checks. HEMA builds the distributed simulator on top |
+| **Indexing & Aliasing** | Explicit slices/pointers; >16B by `*const`; in-place init | Slices alias backing arrays; document ownership | Views borrow; `v[i]`/`get_view` borrow, `Vec.get` clones on hit. Fixed slabs addressed by `u32` slot index; no long-lived element views into growable `Vec`s |
+| **Integers & Overflow** | Explicit `u8..u128`, avoid `usize`; `@divExact`/`@divFloor` | Avoid assuming 64-bit `int`; check overflow | Fixed-width `u8..u64`/`i8..i64`; checked arithmetic traps by default (`integer_overflow`, `division_by_zero`, `bounds_check`); `@overflow(wrap)` explicit wrapping; no `as` — use `.to_u64()` etc.; explicit division helpers |
+| **Determinism** | No wall-clock/OS-RNG in core; zeroed padding; deterministic hashes | Sort map keys; inject clock/RNG | Only seeded `hema.sim.Prng` in core/sim; no floats in scheduling/fault probabilities; ordered event queue by `(deliver_tick, seq_id)`; canonical hashing over fixed-order arrays; zeroed padding |
+| **Naming & Formatting** | `snake_case`, units last, 4 spaces, ≤100 cols, ≤70 lines, `zig fmt` | `MixedCaps`, units last, `gofmt`, ~70 lines | `snake_case`, `PascalCase` types, units last (`latency_ticks_max`), `.` paths (no `::`), ~70 lines/~100 cols; no formatter yet — `blood check`/`blood lint` gates |
+| **Trust Boundaries** | `@ptrCast`, syscalls, alignment | `unsafe`, cgo, reflection, `exec`, `os.OpenRoot` | `std.Unsafe`, raw pointers/FFI (`extern service`, `std.os.Libc`, `@export`) isolated in `src/prod/`; `caps` in `package.blood` limits host access |
+| **Dependencies** | Zero dependencies apart from Zig | Minimal deps | Zero external deps for HEMA core; stdlib only; optional `verify` test dep if later needed |
 
 ---
 
-## Where Go TigerStyle Diverges (and Why Blood Follows Original TigerStyle Instead)
+## Key Blood 0.0.28 Language Traps
 
-1. **Production assertions:** Predixus `Go-Tiger-Style` strips assertions in release via `//go:build debug`. Original TigerBeetle explicitly forbids stripping assertions (`ReleaseFast` is unsupported) because silent state corruption is worse than crashing. **Blood follows original TigerStyle: keep assertions ON in production.**
-2. **Goroutines vs. Single-Threaded Loop:** Most of Qompass Go TigerStyle's complexity (worker pools, channel ownership, context cancellation, mutex protocols, `-race`) exists to tame Go's preemptive goroutine runtime. Blood has no goroutine runtime — adopting TigerBeetle's single-threaded event loop eliminates the entire class of concurrency bugs and makes DST trivial to keep 100% deterministic.
-3. **Interfaces vs. Explicit `&mut Env` (and Opt-In Effects):** Go threads `Clock`/`RNG`/I/O interfaces manually. Blood offers algebraic effects (`/ {Clock, Random, Storage, Network}`), which are compelling on paper, but Blood's self-hosted compiler uses 0 effects today and `GAP-15` caps effect returns at 8 bytes. Default to concrete `&mut Env` / `Outbox` structs for core/DST code, and opt into effects only after small-scale validation.
+| Trap | Rule / Fix |
+|---|---|
+| `let mut` | Removed. `let` locals are mutable; params need `mut` at decl and call site |
+| Inherent `impl Type { ... }` | Not allowed. Write methods as `pub fn Type.name(x: Type, ...)`. `impl` is only `impl Trait for Type` |
+| `self` keyword | Cannot be a parameter name; name the receiver (`prng`, `node`, `queue`) |
+| Structural traits | Never derive/impl `Clone`, `Copy`, `Discard`; `@derive(Copy, Eq, Show, Ord)` writes impls |
+| `::` paths | Use `.` paths and `namespace`; no imports — full paths or `@prelude` |
+| `as` casts | No `as`; use `.to_u64()` / `.to_u32()` etc. |
+| `/* */` comments | Use `//` / `///` only |
+| `str` ownership | Plain `str` owns (24B, ≤23 inline); `view str` borrows. `s.clone()` duplicates; `s.to_owned()` owns a view |
+| Cloning by accident | `Vec.get`, `Map.get` clone; prefer `get_view`, `v[i]`, `get_view_str` |
+| Runtime traps | Arithmetic overflow/divide-by-zero/bounds/assertion trap; `@overflow(wrap)` for intentional wrapping; `@budget` limits steps/allocs/copies |
+| `blood check` outside a package | Needs `package.blood` / `workspace.blood`; use `blood check --json` for diagnostics |
+| Test `provide`/`?` | Allowed in sibling `*_tests.blood` and inline `test` blocks; roots wire `provide { std.sys.Host }` or test layers |
+| Lint advice | `blood lint` exits 1 on warnings and advice-level findings such as `unmarked_copy`, `conditional_assert`; treat 0 findings as a gate |
 
 ---
 
-## Current Blood Compiler Constraints You Must Account For
+## Why Blood Keeps Original TigerStyle's Assertions
 
-From `jkindrix/blood/docs/KNOWN_LIMITATIONS.md` (2026-12):
-
-| Gap | Actual Compiler Behavior | Blood TigerStyle Rule / Workaround |
-|---|---|---|
-| **GAP-15** | Effect op results and `with ... handle` results > 8 bytes fail codegen (`E0806`) | All effect ops return scalars (`()`, `bool`, `u32`, `u64`, `i64`); pass larger values via `&mut` out-params or `u32` pool indices |
-| **Single-shot handlers** | Effects compile to `setjmp`/`longjmp`, not captured continuations | Tail-resumptive ops only for I/O/state; non-resumptive for abort/error; never design around async/generator suspension |
-| **GAP-13** | Bare `with Handler handle { ... }` emits invalid LLVM IR | Always write `with Handler {} handle { ... }` |
-| **GAP-17** | Built-in `println_*` / `print_*` are NOT tracked as `/ {IO}` | Forbid built-in I/O in domain/sim modules; route through `effect Trace`; enforce via static grep check |
-| **GAP-16** | Type errors in imported modules print as **warnings**, not errors | Run `blood check` on every module directly and fail CI on any warning |
-| **GAP-19** | `&vec[i]` takes a reference to a *copy* of the element | Never alias into a `Vec` via `&v[i]`; use `u32` indices into pre-allocated arrays/slabs |
-| **GAP-20** | Returning `&local` aborts without source location on `build`/`run` | Use `&mut Target` out-parameters for in-place initialization |
-| **GAP-12** | 17 builtins (`print_f64`, `print_u64`, `print_bool`, `print_char`, `file_open/close/size`, `read_int`) fail at link time | Write pure-Blood formatting helpers (`u64` decimal/hex) and use verified FFI bridges for real OS I/O |
-| **GAP-18** | Free-function overloading rejected (`E0214`); no runtime multiple dispatch | Use explicit distinct names (`assert_eq_u32`, `assert_eq_u64`) or compile-time `impl` methods |
-| **GAP-11** | Content hashes (`use hash(...)`) unstable when referencing other definitions | Use normal module imports; do not depend on `use hash(...)` |
-| **No local decls** | `struct`/`enum`/`const`/`effect`/`handler` rejected inside functions | Place all type/const/effect/handler definitions at module scope |
-| **Generic `impl<T>` hazard** | Instantiating the same `impl<T>` method for two different `T`s in one scope can collide on `body_tv` | Use monomorphic concrete containers (`SlabU32`, `RingQueueU64`) in core code |
-| **No stdlib File/Net/Sync** | Only raw `LibcIO` / `pthread` FFI bridges exist | Build thin, explicit `src/prod/` adapter handlers over FFI; never leak FFI into core state machines |
+Predixus `Go-Tiger-Style` strips assertions in release via `//go:build debug`. Original TigerBeetle explicitly rejects builds that disable assertions because silent state corruption is worse than crashing. Blood 0.0.28 has no debug-only assertion mode and traps on `assert` in all builds — aligned with TigerBeetle's rule. Keep invariants as assertions and keep the purity gate (`scripts/check_purity.sh`) on `src/core/`.

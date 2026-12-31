@@ -1,0 +1,266 @@
+// Fault-injecting packet network simulator for HEMA.
+//
+// Fixed-capacity byte slab addressed by u32 slot indices, deterministic
+// free-list, bounded per-link in-flight packets, and PRNG-driven drop,
+// duplicate, reorder (extra latency), and symmetric partitions.
+namespace hema.sim
+
+pub const LINK_INFLIGHT_MAX: u32 = 256
+
+@derive(Copy, Eq, Show)
+pub struct NetworkConfig {
+    pub drop_num: u32,
+    pub drop_den: u32,
+    pub duplicate_num: u32,
+    pub duplicate_den: u32,
+    pub reorder_num: u32,
+    pub reorder_den: u32,
+    pub latency_ticks_min: u64,
+    pub latency_ticks_max: u64,
+    pub reorder_extra_ticks: u64,
+}
+
+pub fn NetworkConfig.none() -> NetworkConfig {
+    NetworkConfig {
+        drop_num: 0u32,
+        drop_den: 1u32,
+        duplicate_num: 0u32,
+        duplicate_den: 1u32,
+        reorder_num: 0u32,
+        reorder_den: 1u32,
+        latency_ticks_min: 1u64,
+        latency_ticks_max: 2u64,
+        reorder_extra_ticks: 4u64,
+    }
+}
+
+pub struct PacketSimulator {
+    pool: Vec<u8>,
+    free_slots: Vec<u32>,
+    slot_lens: Vec<u32>,
+    slot_in_use: Vec<u8>,
+    link_open: Vec<u8>,
+    link_inflight: Vec<u32>,
+    config: NetworkConfig,
+    sent_count: u64,
+    dropped_count: u64,
+    duplicate_count: u64,
+    delivered_count: u64,
+}
+
+fn link_index(from: u32, to: u32) -> u64 {
+    assert from < hema.core.NODES_MAX
+    assert to < hema.core.NODES_MAX
+    from.to_u64() * hema.core.NODES_MAX.to_u64() + to.to_u64()
+}
+
+pub fn PacketSimulator.new(config: NetworkConfig) -> PacketSimulator {
+    assert config.drop_den > 0u32
+    assert config.duplicate_den > 0u32
+    assert config.reorder_den > 0u32
+    assert config.latency_ticks_min < config.latency_ticks_max
+    let pool = Vec.zeroed_u8(
+        hema.core.PACKET_POOL_MAX.to_u64() * hema.core.PACKET_BYTES_MAX.to_u64(),
+    )
+    let free_slots = Vec.with_capacity<u32>(hema.core.PACKET_POOL_MAX.to_u64())
+    let i: u32 = 0u32
+    while i < hema.core.PACKET_POOL_MAX {
+        // Push descending so try_pop returns slot 0, 1, 2, ... in order.
+        free_slots.push(hema.core.PACKET_POOL_MAX - 1u32 - i)
+        i = i + 1u32
+    }
+    let link_cells = hema.core.NODES_MAX.to_u64() * hema.core.NODES_MAX.to_u64()
+    PacketSimulator {
+        pool: pool,
+        free_slots: free_slots,
+        slot_lens: Vec.filled<u32>(hema.core.PACKET_POOL_MAX.to_u64(), 0u32),
+        slot_in_use: Vec.filled<u8>(hema.core.PACKET_POOL_MAX.to_u64(), 0u8),
+        link_open: Vec.filled<u8>(link_cells, 1u8),
+        link_inflight: Vec.filled<u32>(link_cells, 0u32),
+        config: config,
+        sent_count: 0u64,
+        dropped_count: 0u64,
+        duplicate_count: 0u64,
+        delivered_count: 0u64,
+    }
+}
+
+pub fn PacketSimulator.free_count(sim: PacketSimulator) -> u64 {
+    sim.free_slots.len()
+}
+
+pub fn PacketSimulator.sent_count(sim: PacketSimulator) -> u64 {
+    sim.sent_count
+}
+
+pub fn PacketSimulator.dropped_count(sim: PacketSimulator) -> u64 {
+    sim.dropped_count
+}
+
+pub fn PacketSimulator.duplicate_count(sim: PacketSimulator) -> u64 {
+    sim.duplicate_count
+}
+
+pub fn PacketSimulator.delivered_count(sim: PacketSimulator) -> u64 {
+    sim.delivered_count
+}
+
+pub fn PacketSimulator.link_is_open(sim: PacketSimulator, from: u32, to: u32) -> bool {
+    let idx = link_index(from, to)
+    sim.link_open[idx] != 0u8
+}
+
+pub fn PacketSimulator.link_inflight_count(sim: PacketSimulator, from: u32, to: u32) -> u32 {
+    let idx = link_index(from, to)
+    sim.link_inflight[idx]
+}
+
+pub fn PacketSimulator.set_link(mut sim: PacketSimulator, from: u32, to: u32, open: bool) {
+    let idx = link_index(from, to)
+    sim.link_open[idx] = if open { 1u8 } else { 0u8 }
+}
+
+/// Symmetrically open or close the partition between two nodes.
+pub fn PacketSimulator.set_partition(mut sim: PacketSimulator, a: u32, b: u32, open: bool) {
+    assert a < hema.core.NODES_MAX
+    assert b < hema.core.NODES_MAX
+    assert a != b
+    sim.set_link(a, b, open)
+    sim.set_link(b, a, open)
+}
+
+fn PacketSimulator.alloc_slot(mut sim: PacketSimulator, payload: [u8]) -> u32 {
+    assert payload.len() <= hema.core.PACKET_BYTES_MAX.to_u64()
+    assert !sim.free_slots.is_empty()
+    let slot = sim.free_slots.try_pop() ?? assert false
+    assert sim.slot_in_use[slot.to_u64()] == 0u8
+    sim.slot_in_use[slot.to_u64()] = 1u8
+    sim.slot_lens[slot.to_u64()] = payload.len().to_u32()
+    let off = slot.to_u64() * hema.core.PACKET_BYTES_MAX.to_u64()
+    let dst = sim.pool.slice_mut(off, off + hema.core.PACKET_BYTES_MAX.to_u64())
+    let z: u64 = 0u64
+    while z < dst.len() {
+        dst[z] = 0u8
+        z = z + 1u64
+    }
+    let i: u64 = 0u64
+    while i < payload.len() {
+        dst[i] = payload[i]
+        i = i + 1u64
+    }
+    slot
+}
+
+fn PacketSimulator.schedule_copy(
+    mut sim: PacketSimulator,
+    mut prng: Prng,
+    mut events: EventQueue,
+    now_tick: u64,
+    from: u32,
+    to: u32,
+    slot: u32,
+    payload_len: u32,
+) {
+    let idx = link_index(from, to)
+    assert sim.link_inflight[idx] < LINK_INFLIGHT_MAX
+    let base = prng.range_u64(
+        sim.config.latency_ticks_min,
+        sim.config.latency_ticks_max,
+    )
+    let extra = if prng.chance(sim.config.reorder_num, sim.config.reorder_den) {
+        sim.config.reorder_extra_ticks
+    } else {
+        0u64
+    }
+    let deliver_tick = now_tick + base + extra
+    let _ = events.schedule(
+        deliver_tick,
+        hema.core.EventKind.PacketDeliver,
+        to,
+        from,
+        to,
+        slot,
+        payload_len.to_u64(),
+    )
+    sim.link_inflight[idx] = sim.link_inflight[idx] + 1u32
+}
+
+/// Attempt to send a packet. Returns true if at least one copy was scheduled.
+pub fn PacketSimulator.send(
+    mut sim: PacketSimulator,
+    mut prng: Prng,
+    mut events: EventQueue,
+    now_tick: u64,
+    from: u32,
+    to: u32,
+    payload: [u8],
+) -> bool {
+    assert from < hema.core.NODES_MAX
+    assert to < hema.core.NODES_MAX
+    assert from != to
+    assert payload.len() <= hema.core.PACKET_BYTES_MAX.to_u64()
+    if !sim.link_is_open(from, to) {
+        sim.dropped_count = sim.dropped_count + 1u64
+        return false
+    }
+    if prng.chance(sim.config.drop_num, sim.config.drop_den) {
+        sim.dropped_count = sim.dropped_count + 1u64
+        return false
+    }
+    let slot = sim.alloc_slot(payload)
+    let payload_len = payload.len().to_u32()
+    sim.schedule_copy(
+        mut prng,
+        mut events,
+        now_tick,
+        from,
+        to,
+        slot,
+        payload_len,
+    )
+    sim.sent_count = sim.sent_count + 1u64
+    if prng.chance(sim.config.duplicate_num, sim.config.duplicate_den) {
+        let dup_slot = sim.alloc_slot(payload)
+        sim.schedule_copy(
+            mut prng,
+            mut events,
+            now_tick,
+            from,
+            to,
+            dup_slot,
+            payload_len,
+        )
+        sim.duplicate_count = sim.duplicate_count + 1u64
+    }
+    true
+}
+
+pub fn PacketSimulator.packet_len(sim: PacketSimulator, slot: u32) -> u32 {
+    assert slot < hema.core.PACKET_POOL_MAX
+    sim.slot_lens[slot.to_u64()]
+}
+
+pub fn PacketSimulator.packet_view(sim: PacketSimulator, slot: u32) -> [u8] {
+    assert slot < hema.core.PACKET_POOL_MAX
+    let off = slot.to_u64() * hema.core.PACKET_BYTES_MAX.to_u64()
+    let len = sim.slot_lens[slot.to_u64()].to_u64()
+    sim.pool.view_range(off, off + len)
+}
+
+/// Release a delivered packet slot and update per-link in-flight accounting.
+pub fn PacketSimulator.complete_delivery(
+    mut sim: PacketSimulator,
+    slot: u32,
+    from: u32,
+    to: u32,
+) {
+    assert slot < hema.core.PACKET_POOL_MAX
+    assert sim.slot_in_use[slot.to_u64()] == 1u8
+    let idx = link_index(from, to)
+    assert sim.link_inflight[idx] > 0u32
+    sim.link_inflight[idx] = sim.link_inflight[idx] - 1u32
+    sim.slot_in_use[slot.to_u64()] = 0u8
+    sim.slot_lens[slot.to_u64()] = 0u32
+    sim.free_slots.push(slot)
+    sim.delivered_count = sim.delivered_count + 1u64
+}

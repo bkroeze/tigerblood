@@ -1,0 +1,169 @@
+namespace hema.sim
+
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+test "clean send schedules and delivers packet" {
+    let sim = PacketSimulator.new(NetworkConfig.none())
+    let prng = Prng.new(1u64)
+    let events = EventQueue.new()
+    let payload: [u8] = "hello"
+    assert sim.free_count() == hema.core.PACKET_POOL_MAX.to_u64()
+    let sent = sim.send(mut prng, mut events, 10u64, 0u32, 1u32, payload)
+    assert sent
+    assert sim.free_count() == hema.core.PACKET_POOL_MAX.to_u64() - 1u64
+    assert sim.sent_count() == 1u64
+    assert sim.link_inflight_count(0u32, 1u32) == 1u32
+    assert events.len() == 1u64
+    let e = events.pop() ?? assert false
+    assert e.kind == .PacketDeliver
+    assert e.deliver_tick == 11u64
+    assert e.from_node == 0u32
+    assert e.to_node == 1u32
+    assert same_bytes(sim.packet_view(e.payload_slot), payload)
+    assert sim.packet_len(e.payload_slot) == 5u32
+    sim.complete_delivery(e.payload_slot, e.from_node, e.to_node)
+    assert sim.free_count() == hema.core.PACKET_POOL_MAX.to_u64()
+    assert sim.delivered_count() == 1u64
+    assert sim.link_inflight_count(0u32, 1u32) == 0u32
+    assert events.is_empty()
+}
+
+test "drops when configured or partitioned" {
+    let cfg = NetworkConfig {
+        drop_num: 1u32,
+        drop_den: 1u32,
+        duplicate_num: 0u32,
+        duplicate_den: 1u32,
+        reorder_num: 0u32,
+        reorder_den: 1u32,
+        latency_ticks_min: 1u64,
+        latency_ticks_max: 2u64,
+        reorder_extra_ticks: 0u64,
+    }
+    let sim = PacketSimulator.new(cfg)
+    let prng = Prng.new(2u64)
+    let events = EventQueue.new()
+    let payload: [u8] = "x"
+    assert !sim.send(mut prng, mut events, 0u64, 0u32, 1u32, payload)
+    assert sim.dropped_count() == 1u64
+    assert events.is_empty()
+    assert sim.free_count() == hema.core.PACKET_POOL_MAX.to_u64()
+
+    let clean = PacketSimulator.new(NetworkConfig.none())
+    let prng2 = Prng.new(3u64)
+    let events2 = EventQueue.new()
+    clean.set_partition(0u32, 1u32, false)
+    assert !clean.link_is_open(0u32, 1u32)
+    assert !clean.link_is_open(1u32, 0u32)
+    assert !clean.send(mut prng2, mut events2, 0u64, 0u32, 1u32, payload)
+    clean.set_partition(0u32, 1u32, true)
+    assert clean.link_is_open(0u32, 1u32)
+    assert clean.link_is_open(1u32, 0u32)
+    assert clean.send(mut prng2, mut events2, 0u64, 0u32, 1u32, payload)
+    assert events2.len() == 1u64
+}
+
+test "duplicate schedules two independent copies" {
+    let cfg = NetworkConfig {
+        drop_num: 0u32,
+        drop_den: 1u32,
+        duplicate_num: 1u32,
+        duplicate_den: 1u32,
+        reorder_num: 0u32,
+        reorder_den: 1u32,
+        latency_ticks_min: 1u64,
+        latency_ticks_max: 2u64,
+        reorder_extra_ticks: 0u64,
+    }
+    let sim = PacketSimulator.new(cfg)
+    let prng = Prng.new(4u64)
+    let events = EventQueue.new()
+    let payload: [u8] = "dup!"
+    assert sim.send(mut prng, mut events, 5u64, 2u32, 3u32, payload)
+    assert sim.duplicate_count() == 1u64
+    assert sim.sent_count() == 1u64
+    assert sim.free_count() == hema.core.PACKET_POOL_MAX.to_u64() - 2u64
+    assert sim.link_inflight_count(2u32, 3u32) == 2u32
+    assert events.len() == 2u64
+    let e1 = events.pop() ?? assert false
+    let e2 = events.pop() ?? assert false
+    assert e1.payload_slot != e2.payload_slot
+    assert same_bytes(sim.packet_view(e1.payload_slot), payload)
+    assert same_bytes(sim.packet_view(e2.payload_slot), payload)
+    sim.complete_delivery(e1.payload_slot, e1.from_node, e1.to_node)
+    sim.complete_delivery(e2.payload_slot, e2.from_node, e2.to_node)
+    assert sim.free_count() == hema.core.PACKET_POOL_MAX.to_u64()
+    assert sim.link_inflight_count(2u32, 3u32) == 0u32
+}
+
+test "reorder adds extra latency" {
+    let cfg = NetworkConfig {
+        drop_num: 0u32,
+        drop_den: 1u32,
+        duplicate_num: 0u32,
+        duplicate_den: 1u32,
+        reorder_num: 1u32,
+        reorder_den: 1u32,
+        latency_ticks_min: 1u64,
+        latency_ticks_max: 2u64,
+        reorder_extra_ticks: 5u64,
+    }
+    let sim = PacketSimulator.new(cfg)
+    let prng = Prng.new(5u64)
+    let events = EventQueue.new()
+    let payload: [u8] = "r"
+    assert sim.send(mut prng, mut events, 100u64, 0u32, 2u32, payload)
+    let e = events.pop() ?? assert false
+    assert e.deliver_tick == 106u64
+}
+
+test "same seed and schedule replay identically" {
+    let cfg = NetworkConfig {
+        drop_num: 1u32,
+        drop_den: 4u32,
+        duplicate_num: 1u32,
+        duplicate_den: 5u32,
+        reorder_num: 1u32,
+        reorder_den: 3u32,
+        latency_ticks_min: 1u64,
+        latency_ticks_max: 6u64,
+        reorder_extra_ticks: 4u64,
+    }
+    let a = PacketSimulator.new(cfg)
+    let b = PacketSimulator.new(cfg)
+    let pa = Prng.new(99u64)
+    let pb = Prng.new(99u64)
+    let ea = EventQueue.new()
+    let eb = EventQueue.new()
+    let payload: [u8] = "replay"
+    for i in 0..200 {
+        let to = ((i % 2u64) + 1u64).to_u32()
+        let _ = a.send(mut pa, mut ea, i * 3u64, 0u32, to, payload)
+        let _ = b.send(mut pb, mut eb, i * 3u64, 0u32, to, payload)
+    }
+    assert ea.len() == eb.len()
+    assert a.free_count() == b.free_count()
+    assert a.dropped_count() == b.dropped_count()
+    assert a.duplicate_count() == b.duplicate_count()
+    assert ea.len() > 0u64
+    while !ea.is_empty() {
+        let x = ea.pop() ?? assert false
+        let y = eb.pop() ?? assert false
+        assert x.deliver_tick == y.deliver_tick
+        assert x.seq_id == y.seq_id
+        assert x.payload_slot == y.payload_slot
+        assert same_bytes(a.packet_view(x.payload_slot), b.packet_view(y.payload_slot))
+    }
+}
