@@ -89,6 +89,6 @@ tigerblood/
 1. **Toolchain pin & gates — delivered (Wave 1.1):** `toolchain: "0.0.28"` in `package.blood`, `docs/TOOLCHAIN.md`, `scripts/check_purity.sh`, `src/core/invariants.blood`.
 2. **Pure-Blood I/O + PRNG — delivered (Wave 1.2):** `parse_u64`/`format_u64` (no host stdio), SplitMix64 with published reference vectors and integer probabilities.
 3. **EventQueue + boundary — delivered (Wave 1.3):** `(deliver_tick, seq_id)` deterministic min-heap, `StepContext`/`Outbox`/`SimEvent`.
-4. **Faulty Network + Toy RSM — Wave 2:** `PacketSimulator` (slab, free-list, drops/dups/reorder/symmetric partitions), `Cluster` clean crash/restart, `Workload`, `toy_rsm`.
-5. **Oracle + Liveness + Replay — Wave 3:** `checker.blood` oracle/convergence/heal, `sim/main.blood` CLI + `--verify-determinism`, `sweep_seeds.sh`, regression seed list.
+4. **Faulty Network + Toy RSM — delivered (Wave 2):** `PacketSimulator` (slab, free-list, drops/dups/reorder/symmetric partitions), `Cluster` clean crash/restart, `Workload`, `toy_rsm`.
+5. **Oracle + Liveness + Replay — delivered (Wave 3):** `checker.blood` oracle/convergence/heal, `runner.blood` chaos+heal loop, `main.blood` CLI + `--verify-determinism`, `sweep_seeds.sh`, `tests/regression_seeds.txt`.
 6. **DST v2 — later:** `SimStorage`, asymmetric partitions/bit-flips, clock skew, swarm `SimConfig`, optional arena/linear spike.

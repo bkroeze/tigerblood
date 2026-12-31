@@ -115,6 +115,15 @@ pub fn PacketSimulator.link_inflight_count(sim: PacketSimulator, from: u32, to: 
     sim.link_inflight[idx]
 }
 
+/// Replace fault-injection parameters (used to disable faults for heal).
+pub fn PacketSimulator.set_config(mut sim: PacketSimulator, config: NetworkConfig) {
+    assert config.drop_den > 0u32
+    assert config.duplicate_den > 0u32
+    assert config.reorder_den > 0u32
+    assert config.latency_ticks_min < config.latency_ticks_max
+    sim.config = config
+}
+
 pub fn PacketSimulator.set_link(mut sim: PacketSimulator, from: u32, to: u32, open: bool) {
     let idx = link_index(from, to)
     sim.link_open[idx] = if open { 1u8 } else { 0u8 }

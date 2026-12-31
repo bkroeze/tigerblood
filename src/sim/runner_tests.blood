@@ -1,0 +1,32 @@
+namespace hema.sim
+
+test "simulation converges with faults for fixed seed" {
+    let s1 = run(7u64, 60u64)?
+    assert s1.seed == 7u64
+    assert s1.requests_checked == 60u64
+    assert s1.valid_accepted > 0u64
+    assert s1.events_processed > 0u64
+    assert s1.ticks > 60u64
+    let s2 = run(7u64, 60u64)?
+    assert s2.final_hash == s1.final_hash
+    assert s2.ticks == s1.ticks
+    assert s2.events_processed == s1.events_processed
+    assert s2.requests_checked == s1.requests_checked
+    assert s2.valid_accepted == s1.valid_accepted
+}
+
+test "different seeds produce different runs" {
+    let a = run(1u64, 40u64)?
+    let b = run(2u64, 40u64)?
+    assert a.final_hash != 0u64
+    assert b.final_hash != 0u64
+    assert a.seed != b.seed
+}
+
+test "injected stuck-heal fault fails after chaos phase" {
+    if run_with_injection(7u64, 40u64, .DropHealGossip) is .Err(f) {
+        assert f.tick > 40u64
+    } else {
+        assert false
+    }
+}

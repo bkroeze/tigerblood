@@ -72,11 +72,13 @@ tigerblood/
 | **W2.1 `PacketSimulator`** | `src/sim/network.blood`: pre-allocated `PACKET_POOL_MAX × PACKET_BYTES_MAX` byte slab + `u32` free-list; bounded per-link in-flight cap; drop, duplicate, reorder/variable delay, symmetric partition matrix; PRNG-driven `send`, `complete_delivery`, link open/close. | 0 leaked slots after drain; unit tests prove drop, duplicate, reorder, and symmetric partition isolation/heal; deterministic replay. |
 | **W2.2 Cluster, Workload & Toy RSM** | `src/sim/cluster.blood` (`NODES_MAX` slots, clean crash/restart); `src/core/toy_rsm.blood` (3-node replicated register/log); `src/sim/workload.blood` (positive + negative space ops). | Crash wipes node RAM/volatile state while preserving durable state; restart recovers; workload emits valid/boundary/retry and invalid/duplicate/crashed-target ops; `src/core/` passes purity gate. |
 
-### Wave 3 — Oracle, Liveness, Determinism Gate & Sweeper (NEXT)
-| Slice | Deliverable | Acceptance Criteria |
-|---|---|---|
-| **W3.1 Online Oracle & Liveness Phase** | `src/sim/checker.blood`: reference oracle checked on every commit/reply; canonical zero-padded state hash; post-chaos heal phase (`HEAL_TICKS_MAX`). | Catches injected safety bug (stale/divergent reply) and injected liveness bug (stuck op after heal); asserts 0 leaked slab slots. |
-| **W3.2 Replay CLI, Determinism & Sweeper** | `src/sim/main.blood` (`--seed`, `--ticks-max`, `--verify-determinism`), `scripts/sweep_seeds.sh`, `tests/regression_seeds.txt`. | `--verify-determinism` double-run has identical final hash/event count; sweeper runs 1,000+ seeds across cores with 0 failures and prints `FAIL seed=<u64> tick=<u64>` on forced bug. |
+### Wave 3 — Oracle, Liveness, Determinism Gate & Sweeper (DONE)
+| Slice | Deliverable | Acceptance Criteria | Status |
+|---|---|---|---|
+| **W3.1 Online Oracle & Liveness Phase** | `src/sim/checker.blood`: reference oracle checked on every commit/reply; canonical zero-padded state hash; post-chaos heal phase (`HEAL_TICKS_MAX`); `src/sim/runner.blood` wires chaos + heal loop. | Catches injected safety bug (stale/divergent reply) and injected liveness bug (stuck op after heal); asserts 0 leaked slab slots. | Done |
+| **W3.2 Replay CLI, Determinism & Sweeper** | `src/sim/main.blood` (`--seed`, `--ticks-max`, `--verify-determinism`), `scripts/sweep_seeds.sh`, `tests/regression_seeds.txt`. | `--verify-determinism` double-run has identical final hash/event count; sweeper runs 1,000+ seeds across cores with 0 failures and prints `FAIL seed=<u64> tick=<u64>` on forced bug. | Done |
+
+**DST v1 status: complete.** CLI binary: `.blood/hema-sim` (`blood build hema.sim.main -o .blood/hema-sim`).
 
 ---
 

@@ -1,0 +1,116 @@
+// HEMA DST v1 CLI entry point.
+//
+// Flags: --seed <u64>, --ticks-max <u64>, --verify-determinism
+namespace hema.sim
+
+const USAGE: str = "usage: hema-sim [--seed N] [--ticks-max N] [--verify-determinism]"
+
+fn print_failure(seed: u64, f: SimFailure) needs { std.sys.Stdio } {
+    let msg: str = "FAIL seed="
+    msg.push(format_u64(seed))
+    msg.push(" tick=")
+    msg.push(format_u64(f.tick))
+    msg.push(" violation=")
+    msg.push(std.text.show(f.violation))
+    std.sys.Stdio.eprintln(msg)
+}
+
+fn print_summary(s: SimSummary) needs { std.sys.Stdio } {
+    let msg: str = "OK seed="
+    msg.push(format_u64(s.seed))
+    msg.push(" hash=")
+    msg.push(format_u64(s.final_hash))
+    msg.push(" ticks=")
+    msg.push(format_u64(s.ticks))
+    msg.push(" events=")
+    msg.push(format_u64(s.events_processed))
+    std.sys.Stdio.eprintln(msg)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let seed: u64 = 0u64
+        let ticks: u64 = TICKS_MAX_DEFAULT
+        let verify: bool = false
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--seed" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 2u8
+                }
+                match parse_u64(args[i + 1u64]) {
+                    .Ok(v) => {
+                        seed = v
+                        i = i + 2u64
+                    },
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln(USAGE)
+                        return 2u8
+                    },
+                }
+            } else if a == "--ticks-max" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 2u8
+                }
+                match parse_u64(args[i + 1u64]) {
+                    .Ok(v) => {
+                        ticks = v
+                        i = i + 2u64
+                    },
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln(USAGE)
+                        return 2u8
+                    },
+                }
+            } else if a == "--verify-determinism" {
+                verify = true
+                i = i + 1u64
+            } else {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            }
+        }
+
+        hema.core.verify_static_invariants()
+        if verify {
+            let first = run(seed, ticks)
+            let second = run(seed, ticks)
+            match (first, second) {
+                (.Ok(a), .Ok(b)) => {
+                    if a.final_hash == b.final_hash && a.ticks == b.ticks && a.events_processed == b.events_processed && a.requests_checked == b.requests_checked && a.valid_accepted == b.valid_accepted {
+                        print_summary(a)
+                        0u8
+                    } else {
+                        std.sys.Stdio.eprintln(
+                            "FAIL seed=${seed} tick=${a.ticks} nondeterministic",
+                        )
+                        1u8
+                    }
+                },
+                (.Err(f), _) => {
+                    print_failure(seed, f)
+                    1u8
+                },
+                (_, .Err(f)) => {
+                    print_failure(seed, f)
+                    1u8
+                },
+            }
+        } else {
+            match run(seed, ticks) {
+                .Ok(s) => {
+                    print_summary(s)
+                    0u8
+                },
+                .Err(f) => {
+                    print_failure(seed, f)
+                    1u8
+                },
+            }
+        }
+    }
+}

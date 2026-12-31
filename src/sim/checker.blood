@@ -1,0 +1,243 @@
+// Online safety oracle, convergence checks, leak checks, and heal helpers.
+namespace hema.sim
+
+@derive(Copy, Eq, Show)
+pub enum CheckViolation {
+    DivergentReply,
+    MissingReply,
+    UnexpectedAccept,
+    ReplicaDivergence,
+    StuckOperation,
+    CrashedNode,
+    LeakedResource,
+}
+
+@derive(Eq, Show)
+pub struct CheckReport {
+    pub final_hash: u64,
+    pub requests_checked: u64,
+    pub valid_accepted: u64,
+    pub valid_dropped: u64,
+    pub invalid_rejected: u64,
+    pub retries_seen: u64,
+    pub leaked_packets: u64,
+    pub pending_events: u64,
+    pub sent_packets: u64,
+    pub dropped_packets: u64,
+    pub duplicate_packets: u64,
+    pub delivered_packets: u64,
+}
+
+/// Reference model for the toy register state machine.
+pub struct Oracle {
+    pub expected: hema.core.ToyDurable,
+    pub requests_checked: u64,
+    pub valid_accepted: u64,
+    pub valid_dropped: u64,
+    pub invalid_rejected: u64,
+    pub retries_seen: u64,
+}
+
+pub fn Oracle.new() -> Oracle {
+    Oracle {
+        expected: hema.core.ToyDurable.empty(),
+        requests_checked: 0u64,
+        valid_accepted: 0u64,
+        valid_dropped: 0u64,
+        invalid_rejected: 0u64,
+        retries_seen: 0u64,
+    }
+}
+
+/// Validate a request/reply pair immediately against the reference model.
+///
+/// Updates expected state when a valid new operation is accepted. Returns the
+/// first safety violation without mutating expected state on error.
+pub fn Oracle.observe(
+    mut oracle: Oracle,
+    req: WorkloadRequest,
+    node_running: bool,
+    reply: Option<hema.core.ToyMessage>,
+) -> Result<(), CheckViolation> {
+    oracle.requests_checked = oracle.requests_checked + 1u64
+    match req.kind {
+        .MalformedOpId => {
+            if reply is .Some(_) {
+                return .Err(.UnexpectedAccept)
+            }
+            oracle.invalid_rejected = oracle.invalid_rejected + 1u64
+            .Ok(())
+        },
+        .InvalidNode => {
+            if reply is .Some(_) {
+                return .Err(.UnexpectedAccept)
+            }
+            if node_running {
+                return .Err(.UnexpectedAccept)
+            }
+            oracle.invalid_rejected = oracle.invalid_rejected + 1u64
+            .Ok(())
+        },
+        .CrashedTarget => {
+            if reply is .Some(_) {
+                return .Err(.UnexpectedAccept)
+            }
+            if node_running {
+                return .Err(.UnexpectedAccept)
+            }
+            oracle.valid_dropped = oracle.valid_dropped + 1u64
+            .Ok(())
+        },
+        .Valid => oracle.observe_valid(req, node_running, reply),
+        .Boundary => oracle.observe_valid(req, node_running, reply),
+        .Retry => {
+            if !node_running {
+                if reply is .Some(_) {
+                    return .Err(.UnexpectedAccept)
+                }
+                oracle.retries_seen = oracle.retries_seen + 1u64
+                return .Ok(())
+            }
+            if reply is .Some(msg) {
+                if msg.op_id != req.op_id || msg.value != req.value {
+                    return .Err(.DivergentReply)
+                }
+                if msg.op_id > oracle.expected.max_op_id {
+                    if oracle.expected.apply(msg) {
+                        oracle.valid_accepted = oracle.valid_accepted + 1u64
+                    }
+                }
+            }
+            oracle.retries_seen = oracle.retries_seen + 1u64
+            .Ok(())
+        },
+    }
+}
+
+fn Oracle.observe_valid(
+    mut oracle: Oracle,
+    req: WorkloadRequest,
+    node_running: bool,
+    reply: Option<hema.core.ToyMessage>,
+) -> Result<(), CheckViolation> {
+    if !node_running {
+        if reply is .Some(_) {
+            return .Err(.UnexpectedAccept)
+        }
+        oracle.valid_dropped = oracle.valid_dropped + 1u64
+        return .Ok(())
+    }
+    if reply is .Some(msg) {
+        if msg.op_id != req.op_id || msg.value != req.value {
+            return .Err(.DivergentReply)
+        }
+        if msg.op_id == 0u64 {
+            return .Err(.UnexpectedAccept)
+        }
+        if msg.op_id > oracle.expected.max_op_id {
+            if oracle.expected.apply(msg) {
+                oracle.valid_accepted = oracle.valid_accepted + 1u64
+            }
+        }
+        return .Ok(())
+    }
+    // No reply: only acceptable when the operation was already superseded.
+    if req.op_id > oracle.expected.max_op_id {
+        return .Err(.MissingReply)
+    }
+    oracle.retries_seen = oracle.retries_seen + 1u64
+    .Ok(())
+}
+
+/// Verify all nodes are running and share the expected winning state.
+pub fn verify_convergence(
+    cluster: Cluster,
+    expected: hema.core.ToyDurable,
+) -> Result<u64, CheckViolation> {
+    let i: u64 = 0u64
+    while i < cluster.len() {
+        let node = cluster.node_view(i.to_u32()) ?? return .Err(.CrashedNode)
+        if node.status != .Running {
+            return .Err(.CrashedNode)
+        }
+        if node.state.durable.max_op_id < expected.max_op_id {
+            return .Err(.StuckOperation)
+        }
+        if !node.state.durable.same_state(expected) {
+            return .Err(.ReplicaDivergence)
+        }
+        i = i + 1u64
+    }
+    .Ok(expected.state_hash)
+}
+
+/// Verify no packet slots or events leaked after the heal phase.
+pub fn verify_no_leaks(
+    network: PacketSimulator,
+    events: EventQueue,
+) -> Result<(), CheckViolation> {
+    if network.free_count() != hema.core.PACKET_POOL_MAX.to_u64() {
+        return .Err(.LeakedResource)
+    }
+    if !events.is_empty() {
+        return .Err(.LeakedResource)
+    }
+    let from: u32 = 0u32
+    while from < hema.core.NODES_MAX {
+        let to: u32 = 0u32
+        while to < hema.core.NODES_MAX {
+            if network.link_inflight_count(from, to) != 0u32 {
+                return .Err(.LeakedResource)
+            }
+            to = to + 1u32
+        }
+        from = from + 1u32
+    }
+    .Ok(())
+}
+
+/// Disable faults, heal all partitions, and restart all crashed nodes.
+pub fn heal(mut network: PacketSimulator, mut cluster: Cluster) {
+    network.set_config(NetworkConfig.none())
+    let a: u32 = 0u32
+    while a < hema.core.NODES_MAX {
+        let b: u32 = 0u32
+        while b < hema.core.NODES_MAX {
+            if a != b {
+                network.set_link(a, b, true)
+            }
+            b = b + 1u32
+        }
+        a = a + 1u32
+    }
+    let i: u32 = 0u32
+    while i < hema.core.NODES_MAX {
+        if !cluster.is_running(i) {
+            cluster.restart(i)
+        }
+        i = i + 1u32
+    }
+}
+
+/// Build a report after final verification succeeds.
+pub fn build_report(
+    oracle: Oracle,
+    network: PacketSimulator,
+    events: EventQueue,
+    final_hash: u64,
+) -> CheckReport {
+    CheckReport {
+        final_hash: final_hash,
+        requests_checked: oracle.requests_checked,
+        valid_accepted: oracle.valid_accepted,
+        valid_dropped: oracle.valid_dropped,
+        invalid_rejected: oracle.invalid_rejected,
+        retries_seen: oracle.retries_seen,
+        leaked_packets: hema.core.PACKET_POOL_MAX.to_u64() - network.free_count(),
+        pending_events: events.len(),
+        sent_packets: network.sent_count(),
+        dropped_packets: network.dropped_count(),
+        duplicate_packets: network.duplicate_count(),
+        delivered_packets: network.delivered_count(),
+    }
+}

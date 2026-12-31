@@ -105,6 +105,14 @@ fn EventQueue.sift_down(mut queue: EventQueue, root_start: u64) {
     }
 }
 
+/// Peek the earliest event without removing it.
+pub fn EventQueue.peek(queue: EventQueue) -> Option<hema.core.SimEvent> {
+    if queue.items.is_empty() {
+        return .None
+    }
+    .Some(queue.items[0u64])
+}
+
 /// Pop the earliest (deliver_tick, seq_id) event, or None if empty.
 pub fn EventQueue.pop(mut queue: EventQueue) -> Option<hema.core.SimEvent> {
     let n = queue.items.len()

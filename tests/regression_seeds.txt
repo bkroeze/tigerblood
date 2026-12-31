@@ -1,0 +1,6 @@
+# Pinned regression seeds for HEMA DST v1.
+# One decimal seed per line; lines starting with # are comments.
+# Replayed with --verify-determinism before each sweep.
+0
+1
+7
