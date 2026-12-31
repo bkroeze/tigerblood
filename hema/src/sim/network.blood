@@ -33,6 +33,12 @@ pub fn PacketPoolConfig.validate(config: PacketPoolConfig) {
 }
 
 @derive(Copy, Eq, Show)
+pub enum PartitionStyle {
+    Symmetric,
+    Asymmetric,
+}
+
+@derive(Copy, Eq, Show)
 pub struct NetworkConfig {
     pub drop_num: u32,
     pub drop_den: u32,
@@ -43,6 +49,8 @@ pub struct NetworkConfig {
     pub latency_ticks_min: u64,
     pub latency_ticks_max: u64,
     pub reorder_extra_ticks: u64,
+    pub bitflip_num: u32 = 0u32,
+    pub bitflip_den: u32 = 1u32,
 }
 
 pub fn NetworkConfig.none() -> NetworkConfig {
@@ -56,6 +64,8 @@ pub fn NetworkConfig.none() -> NetworkConfig {
         latency_ticks_min: 1u64,
         latency_ticks_max: 2u64,
         reorder_extra_ticks: 4u64,
+        bitflip_num: 0u32,
+        bitflip_den: 1u32,
     }
 }
 
@@ -72,6 +82,7 @@ pub struct PacketSimulator {
     dropped_count: u64,
     duplicate_count: u64,
     delivered_count: u64,
+    corrupted_count: u64,
 }
 
 fn link_index(nodes_max: u32, from: u32, to: u32) -> u64 {
@@ -93,6 +104,8 @@ pub fn PacketSimulator.new_with_pool(
     assert config.duplicate_den > 0u32
     assert config.reorder_den > 0u32
     assert config.latency_ticks_min < config.latency_ticks_max
+    assert config.bitflip_den > 0u32
+    assert config.bitflip_num <= config.bitflip_den
     bounds.validate()
     let pool = Vec.zeroed_u8(
         bounds.packet_pool_max.to_u64() * bounds.packet_bytes_max.to_u64(),
@@ -118,6 +131,7 @@ pub fn PacketSimulator.new_with_pool(
         dropped_count: 0u64,
         duplicate_count: 0u64,
         delivered_count: 0u64,
+        corrupted_count: 0u64,
     }
 }
 
@@ -145,6 +159,10 @@ pub fn PacketSimulator.delivered_count(sim: PacketSimulator) -> u64 {
     sim.delivered_count
 }
 
+pub fn PacketSimulator.corrupted_count(sim: PacketSimulator) -> u64 {
+    sim.corrupted_count
+}
+
 pub fn PacketSimulator.link_is_open(sim: PacketSimulator, from: u32, to: u32) -> bool {
     let idx = link_index(sim.pool_cfg.nodes_max, from, to)
     sim.link_open[idx] != 0u8
@@ -161,10 +179,23 @@ pub fn PacketSimulator.set_config(mut sim: PacketSimulator, config: NetworkConfi
     assert config.duplicate_den > 0u32
     assert config.reorder_den > 0u32
     assert config.latency_ticks_min < config.latency_ticks_max
+    assert config.bitflip_den > 0u32
+    assert config.bitflip_num <= config.bitflip_den
     sim.config = config
 }
 
 pub fn PacketSimulator.set_link(mut sim: PacketSimulator, from: u32, to: u32, open: bool) {
+    let idx = link_index(sim.pool_cfg.nodes_max, from, to)
+    sim.link_open[idx] = if open { 1u8 } else { 0u8 }
+}
+
+/// Open or close only the directed link `from -> to` (asymmetric partition primitive).
+pub fn PacketSimulator.set_directed_partition(
+    mut sim: PacketSimulator,
+    from: u32,
+    to: u32,
+    open: bool,
+) {
     let idx = link_index(sim.pool_cfg.nodes_max, from, to)
     sim.link_open[idx] = if open { 1u8 } else { 0u8 }
 }
@@ -258,6 +289,7 @@ pub fn PacketSimulator.send(
     }
     let slot = sim.alloc_slot(payload)
     let payload_len = payload.len().to_u32()
+    sim.maybe_corrupt_slot(mut prng, slot, payload_len)
     sim.schedule_copy(
         mut prng,
         mut events,
@@ -270,6 +302,7 @@ pub fn PacketSimulator.send(
     sim.sent_count = sim.sent_count + 1u64
     if prng.chance(sim.config.duplicate_num, sim.config.duplicate_den) {
         let dup_slot = sim.alloc_slot(payload)
+        sim.maybe_corrupt_slot(mut prng, dup_slot, payload_len)
         sim.schedule_copy(
             mut prng,
             mut events,
@@ -282,6 +315,30 @@ pub fn PacketSimulator.send(
         sim.duplicate_count = sim.duplicate_count + 1u64
     }
     true
+}
+
+fn PacketSimulator.maybe_corrupt_slot(
+    mut sim: PacketSimulator,
+    mut prng: Prng,
+    slot: u32,
+    payload_len: u32,
+) {
+    if payload_len == 0u32 {
+        return
+    }
+    if sim.config.bitflip_num == 0u32 {
+        return
+    }
+    if !prng.chance(sim.config.bitflip_num, sim.config.bitflip_den) {
+        return
+    }
+    let byte_index = prng.range_u64(0u64, payload_len.to_u64())
+    let bit_index = prng.range_u64(0u64, 8u64).to_u32()
+    let off = slot.to_u64() * sim.pool_cfg.packet_bytes_max.to_u64() + byte_index
+    let old = sim.pool[off]
+    let mask = (1u32 << bit_index).to_u8()
+    sim.pool[off] = old ^ mask
+    sim.corrupted_count = sim.corrupted_count + 1u64
 }
 
 pub fn PacketSimulator.packet_len(sim: PacketSimulator, slot: u32) -> u32 {

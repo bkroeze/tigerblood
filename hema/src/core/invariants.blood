@@ -66,6 +66,18 @@ pub fn div_ceil(a: i64, b: i64) -> i64 {
     q
 }
 
+/// Deterministic 64-bit FNV-1a checksum over bytes.
+@overflow(wrap)
+pub fn checksum64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 0x100000001b3u64
+        i = i + 1u64
+    }
+    h
+}
+
 /// Check static constant relationships at program/test/simulator startup.
 ///
 /// Blood has no compile-time assertion yet, so every entry point calls this

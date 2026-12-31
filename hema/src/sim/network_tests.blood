@@ -246,6 +246,71 @@ test "4096-byte packets use larger bounded slab and leak no slots" {
     assert events.is_empty()
 }
 
+test "asymmetric directed partition blocks only one direction" {
+    let sim = PacketSimulator.new(NetworkConfig.none())
+    let prng = Prng.new(17u64)
+    let events = EventQueue.new()
+    let payload: [u8] = "one-way"
+    sim.set_directed_partition(0u32, 1u32, false)
+    assert !sim.link_is_open(0u32, 1u32)
+    assert sim.link_is_open(1u32, 0u32)
+    assert !sim.send(mut prng, mut events, 0u64, 0u32, 1u32, payload)
+    assert sim.dropped_count() == 1u64
+    assert sim.send(mut prng, mut events, 1u64, 1u32, 0u32, payload)
+    let e = events.pop() ?? assert false
+    assert e.from_node == 1u32
+    assert e.to_node == 0u32
+    sim.complete_delivery(e.payload_slot, e.from_node, e.to_node)
+    assert sim.free_count() == hema.core.PACKET_POOL_MAX.to_u64()
+    assert sim.link_inflight_count(0u32, 1u32) == 0u32
+    assert sim.link_inflight_count(1u32, 0u32) == 0u32
+    assert events.is_empty()
+    sim.set_directed_partition(0u32, 1u32, true)
+    assert sim.link_is_open(0u32, 1u32)
+    assert sim.send(mut prng, mut events, 2u64, 0u32, 1u32, payload)
+    let e2 = events.pop() ?? assert false
+    sim.complete_delivery(e2.payload_slot, e2.from_node, e2.to_node)
+    assert sim.free_count() == hema.core.PACKET_POOL_MAX.to_u64()
+}
+
+test "wire bit-flips are deterministic and checksum-detectable" {
+    let cfg = NetworkConfig {
+        drop_num: 0u32,
+        drop_den: 1u32,
+        duplicate_num: 0u32,
+        duplicate_den: 1u32,
+        reorder_num: 0u32,
+        reorder_den: 1u32,
+        latency_ticks_min: 1u64,
+        latency_ticks_max: 2u64,
+        reorder_extra_ticks: 0u64,
+        bitflip_num: 1u32,
+        bitflip_den: 1u32,
+    }
+    let a = PacketSimulator.new(cfg)
+    let b = PacketSimulator.new(cfg)
+    let pa = Prng.new(99u64)
+    let pb = Prng.new(99u64)
+    let ea = EventQueue.new()
+    let eb = EventQueue.new()
+    let payload: [u8] = "wire-checksum-payload"
+    assert a.send(mut pa, mut ea, 0u64, 0u32, 1u32, payload)
+    assert b.send(mut pb, mut eb, 0u64, 0u32, 1u32, payload)
+    assert a.corrupted_count() == 1u64
+    assert b.corrupted_count() == 1u64
+    let x = ea.pop() ?? assert false
+    let y = eb.pop() ?? assert false
+    let va = a.packet_view(x.payload_slot)
+    let vb = b.packet_view(y.payload_slot)
+    assert same_bytes(va, vb)
+    assert !same_bytes(va, payload)
+    assert hema.core.checksum64(va) != hema.core.checksum64(payload)
+    a.complete_delivery(x.payload_slot, x.from_node, x.to_node)
+    b.complete_delivery(y.payload_slot, y.from_node, y.to_node)
+    assert a.free_count() == hema.core.PACKET_POOL_MAX.to_u64()
+    assert b.free_count() == hema.core.PACKET_POOL_MAX.to_u64()
+}
+
 test "same seed and schedule replay identically" {
     let cfg = NetworkConfig {
         drop_num: 1u32,

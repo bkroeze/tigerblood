@@ -1,0 +1,103 @@
+// Per-node simulated clocks with offset, drift, and forward/backward step jumps.
+//
+// Readings are pure functions of a caller-supplied base time so the same jump
+// schedule replays identically. Drift uses integer parts-per-million arithmetic
+// (no floating point).
+namespace hema.sim
+
+pub const CLOCK_NODES_MAX: u32 = 16
+pub const CLOCK_DRIFT_PPM_MAX: i32 = 100_000
+const CLOCK_PPM_DEN: i64 = 1_000_000i64
+
+@derive(Copy, Eq, Show)
+pub struct ClockNode {
+    pub offset_ns: i64,
+    pub drift_ppm: i32,
+    pub jump_ns: i64,
+}
+
+pub struct SimClock {
+    nodes: Vec<ClockNode>,
+}
+
+pub fn SimClock.new(node_count: u32) -> SimClock {
+    assert node_count > 0u32
+    assert node_count <= CLOCK_NODES_MAX
+    let nodes = Vec.with_capacity<ClockNode>(node_count.to_u64())
+    let i: u32 = 0u32
+    while i < node_count {
+        nodes.push(ClockNode {
+            offset_ns: 0i64,
+            drift_ppm: 0i32,
+            jump_ns: 0i64,
+        })
+        i = i + 1u32
+    }
+    SimClock { nodes: nodes }
+}
+
+pub fn SimClock.len(clock: SimClock) -> u64 {
+    clock.nodes.len()
+}
+
+fn clock_assert_node(clock: SimClock, node: u32) {
+    assert node.to_u64() < clock.nodes.len()
+}
+
+pub fn SimClock.set_offset(mut clock: SimClock, node: u32, offset_ns: i64) {
+    clock_assert_node(clock, node)
+    let idx = node.to_u64()
+    let slot = clock.nodes.slice_mut(idx, idx + 1u64)
+    slot[0].offset_ns = offset_ns
+}
+
+pub fn SimClock.set_drift_ppm(mut clock: SimClock, node: u32, drift_ppm: i32) {
+    clock_assert_node(clock, node)
+    assert drift_ppm >= -CLOCK_DRIFT_PPM_MAX
+    assert drift_ppm <= CLOCK_DRIFT_PPM_MAX
+    let idx = node.to_u64()
+    let slot = clock.nodes.slice_mut(idx, idx + 1u64)
+    slot[0].drift_ppm = drift_ppm
+}
+
+/// Inject a forward (positive) or backward (negative) deliberate clock step.
+pub fn SimClock.step_jump(mut clock: SimClock, node: u32, delta_ns: i64) {
+    clock_assert_node(clock, node)
+    let idx = node.to_u64()
+    let slot = clock.nodes.slice_mut(idx, idx + 1u64)
+    slot[0].jump_ns = slot[0].jump_ns + delta_ns
+}
+
+pub fn SimClock.offset_ns(clock: SimClock, node: u32) -> i64 {
+    clock_assert_node(clock, node)
+    let item = clock.nodes.get_view(node.to_u64()) ?? assert false
+    item.offset_ns
+}
+
+pub fn SimClock.drift_ppm(clock: SimClock, node: u32) -> i32 {
+    clock_assert_node(clock, node)
+    let item = clock.nodes.get_view(node.to_u64()) ?? assert false
+    item.drift_ppm
+}
+
+pub fn SimClock.jump_ns(clock: SimClock, node: u32) -> i64 {
+    clock_assert_node(clock, node)
+    let item = clock.nodes.get_view(node.to_u64()) ?? assert false
+    item.jump_ns
+}
+
+fn clock_mul_div_floor(a: i64, b: i64, den: i64) -> i64 {
+    assert den > 0i64
+    let q = hema.core.div_floor(a, den)
+    let r = a - q * den
+    q * b + hema.core.div_floor(r * b, den)
+}
+
+/// Read node `node`'s clock at shared monotonic base time `base_ns`.
+pub fn SimClock.now_ns(clock: SimClock, node: u32, base_ns: i64) -> i64 {
+    clock_assert_node(clock, node)
+    assert base_ns >= 0i64
+    let item = clock.nodes.get_view(node.to_u64()) ?? assert false
+    let drift = clock_mul_div_floor(base_ns, item.drift_ppm.to_i64(), CLOCK_PPM_DEN)
+    base_ns + item.offset_ns + drift + item.jump_ns
+}
