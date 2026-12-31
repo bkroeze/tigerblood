@@ -1,0 +1,234 @@
+namespace hema.sim
+
+fn storage_pattern(tag: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(STORAGE_SECTOR_BYTES.to_u64())
+    let i: u64 = 0u64
+    while i < STORAGE_SECTOR_BYTES.to_u64() {
+        b.push_byte(((i % 251u64).to_u8()) ^ tag)
+        i = i + 1u64
+    }
+    b
+}
+
+fn storage_same(a: std.bytes.Bytes, b: std.bytes.Bytes) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let av = a.view_of()
+    let bv = b.view_of()
+    while i < a.len() {
+        if av[i] != bv[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn storage_all_zero(a: std.bytes.Bytes) -> bool {
+    let i: u64 = 0u64
+    let av = a.view_of()
+    while i < a.len() {
+        if av[i] != 0u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+test "unfsynced writes vanish while fsynced writes survive crash" {
+    let cfg = StorageConfig {
+        crash_persist_num: 0u32,
+        crash_persist_den: 1u32,
+        torn_num: 0u32,
+        ..StorageConfig.default()
+    }
+    let sim = SimStorage.new(11u64, cfg)
+    let out = std.bytes.Bytes.new()
+    let kept = storage_pattern(1u8)
+    sim.write_sector(1u32, kept.view_of())?
+    assert sim.dirty_count() == 1u64
+    assert sim.fsync() == 1u64
+    assert sim.dirty_count() == 0u64
+    let pending = storage_pattern(2u8)
+    sim.write_sector(2u32, pending.view_of())?
+    assert sim.dirty_count() == 1u64
+    let report = sim.crash()
+    assert report.persisted == 0u64
+    assert report.lost == 1u64
+    assert report.torn == 0u64
+    assert sim.dirty_count() == 0u64
+    sim.read_sector(1u32, mut out)?
+    assert storage_same(out, kept)
+    sim.read_sector(2u32, mut out)?
+    assert storage_all_zero(out)
+}
+
+test "crash subset replay is deterministic and torn writes fail checksum" {
+    let subset_cfg = StorageConfig {
+        crash_persist_num: 1u32,
+        crash_persist_den: 2u32,
+        torn_num: 0u32,
+        ..StorageConfig.default()
+    }
+    let data = storage_pattern(7u8)
+    let out = std.bytes.Bytes.new()
+    let saw_persisted: bool = false
+    let saw_lost: bool = false
+    let seed: u64 = 0u64
+    while seed < 32u64 {
+        let a = SimStorage.new(seed, subset_cfg)
+        let b = SimStorage.new(seed, subset_cfg)
+        a.write_sector(0u32, data.view_of())?
+        b.write_sector(0u32, data.view_of())?
+        let ra = a.crash()
+        let rb = b.crash()
+        assert ra == rb
+        if ra.persisted == 1u64 {
+            saw_persisted = true
+            a.read_sector(0u32, mut out)?
+            assert storage_same(out, data)
+        }
+        if ra.lost == 1u64 {
+            saw_lost = true
+            a.read_sector(0u32, mut out)?
+            assert storage_all_zero(out)
+        }
+        seed = seed + 1u64
+    }
+    assert saw_persisted
+    assert saw_lost
+
+    let torn_cfg = StorageConfig {
+        crash_persist_num: 1u32,
+        crash_persist_den: 1u32,
+        torn_num: 1u32,
+        torn_den: 1u32,
+        ..StorageConfig.default()
+    }
+    let torn = SimStorage.new(12u64, torn_cfg)
+    torn.write_sector(0u32, data.view_of())?
+    let report = torn.crash()
+    assert report.persisted == 0u64
+    assert report.torn == 1u64
+    match torn.read_sector(0u32, mut out) {
+        .Err(.ChecksumMismatch) => assert true,
+        _ => assert false,
+    }
+}
+
+test "dirty write buffer is bounded and fsync clears it" {
+    let cfg = StorageConfig {
+        dirty_writes_max: 2u32,
+        ..StorageConfig.default()
+    }
+    let sim = SimStorage.new(3u64, cfg)
+    let data = storage_pattern(9u8)
+    sim.write_sector(0u32, data.view_of())?
+    sim.write_sector(1u32, data.view_of())?
+    assert sim.dirty_count() == 2u64
+    match sim.write_sector(2u32, data.view_of()) {
+        .Err(.DirtyFull) => assert true,
+        _ => assert false,
+    }
+    assert sim.fsync() == 2u64
+    assert sim.dirty_count() == 0u64
+    sim.write_sector(2u32, data.view_of())?
+    assert sim.dirty_count() == 1u64
+}
+
+test "read write faults detect eio bitrot and misdirected writes" {
+    let data = storage_pattern(4u8)
+    let out = std.bytes.Bytes.new()
+
+    let eio_cfg = StorageConfig {
+        eio_num: 1u32,
+        eio_den: 1u32,
+        ..StorageConfig.default()
+    }
+    let eio = SimStorage.new(21u64, eio_cfg)
+    match eio.write_sector(0u32, data.view_of()) {
+        .Err(.Eio) => assert true,
+        _ => assert false,
+    }
+    assert eio.dirty_count() == 0u64
+
+    let bitrot_cfg = StorageConfig {
+        bitrot_num: 1u32,
+        bitrot_den: 1u32,
+        ..StorageConfig.default()
+    }
+    let bitrot = SimStorage.new(22u64, bitrot_cfg)
+    bitrot.write_sector(0u32, data.view_of())?
+    assert bitrot.fsync() == 1u64
+    match bitrot.read_sector(0u32, mut out) {
+        .Err(.ChecksumMismatch) => assert true,
+        _ => assert false,
+    }
+
+    let mis_cfg = StorageConfig {
+        misdirected_num: 1u32,
+        misdirected_den: 1u32,
+        ..StorageConfig.default()
+    }
+    let mis = SimStorage.new(23u64, mis_cfg)
+    mis.write_sector(0u32, data.view_of())?
+    assert mis.fsync() == 1u64
+    mis.read_sector(0u32, mut out)?
+    assert storage_all_zero(out)
+    mis.read_sector(1u32, mut out)?
+    assert storage_same(out, data)
+}
+
+test "async completions may reorder but replay deterministically" {
+    let cfg = StorageConfig {
+        ..StorageConfig.default()
+    }
+    let data_a = storage_pattern(11u8)
+    let data_b = storage_pattern(12u8)
+    let out = std.bytes.Bytes.new()
+    let saw_inversion: bool = false
+    let seed: u64 = 0u64
+    while seed < 32u64 {
+        let sim = SimStorage.new(seed, cfg)
+        let replay = SimStorage.new(seed, cfg)
+        let sa1 = sim.submit_write(0u32, data_a.view_of(), 0u64)?
+        let sa2 = sim.submit_write(1u32, data_b.view_of(), 0u64)?
+        let sb1 = replay.submit_write(0u32, data_a.view_of(), 0u64)?
+        let sb2 = replay.submit_write(1u32, data_b.view_of(), 0u64)?
+        assert sa1 == sb1
+        assert sa2 == sb2
+        assert sim.pending_count() == 2u64
+        let ca1 = sim.poll_completion(10u64) ?? assert false
+        let ca2 = sim.poll_completion(10u64) ?? assert false
+        let cb1 = replay.poll_completion(10u64) ?? assert false
+        let cb2 = replay.poll_completion(10u64) ?? assert false
+        assert ca1 == cb1
+        assert ca2 == cb2
+        assert ca1.ok && ca2.ok
+        assert sim.pending_count() == 0u64
+        if ca1.seq == sa2 {
+            saw_inversion = true
+        }
+        assert sim.fsync() == 2u64
+        assert replay.fsync() == 2u64
+        sim.read_sector(0u32, mut out)?
+        assert storage_same(out, data_a)
+        sim.read_sector(1u32, mut out)?
+        assert storage_same(out, data_b)
+        seed = seed + 1u64
+    }
+    assert saw_inversion
+
+    let pending_sim = SimStorage.new(5u64, cfg)
+    let _seq = pending_sim.submit_write(0u32, data_a.view_of(), 0u64)?
+    assert pending_sim.pending_count() == 1u64
+    let report = pending_sim.crash()
+    assert report.persisted == 0u64
+    assert pending_sim.pending_count() == 0u64
+    assert pending_sim.dirty_count() == 0u64
+    pending_sim.read_sector(0u32, mut out)?
+    assert storage_all_zero(out)
+}

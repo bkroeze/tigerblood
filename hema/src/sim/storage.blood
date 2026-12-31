@@ -1,0 +1,470 @@
+// Crash-consistent fixed-sector storage simulator.
+//
+// Each SimStorage owns a durable sector image plus a bounded dirty-write
+// buffer. fsync moves dirty writes into the durable image; power-loss crash
+// persists a PRNG-selected subset of dirty writes and may tear a persisted
+// sector in half. Checksums are paired on write and verified immediately on
+// read, so EIO, torn writes, and silent bitrot fail closed as typed errors.
+namespace hema.sim
+
+pub const STORAGE_SECTORS_MAX: u32 = 8
+pub const STORAGE_SECTOR_BYTES: u32 = hema.core.SECTOR_BYTES
+pub const DIRTY_WRITES_MAX: u32 = 8
+pub const STORAGE_PENDING_MAX: u32 = 16
+
+@derive(Copy, Eq, Show)
+pub struct StorageConfig {
+    pub sector_count: u32,
+    pub dirty_writes_max: u32,
+    pub eio_num: u32,
+    pub eio_den: u32,
+    pub misdirected_num: u32,
+    pub misdirected_den: u32,
+    pub bitrot_num: u32,
+    pub bitrot_den: u32,
+    pub crash_persist_num: u32,
+    pub crash_persist_den: u32,
+    pub torn_num: u32,
+    pub torn_den: u32,
+    pub completion_ticks_min: u64,
+    pub completion_ticks_max: u64,
+}
+
+pub fn StorageConfig.default() -> StorageConfig {
+    StorageConfig {
+        sector_count: 4u32,
+        dirty_writes_max: DIRTY_WRITES_MAX,
+        eio_num: 0u32,
+        eio_den: 1u32,
+        misdirected_num: 0u32,
+        misdirected_den: 1u32,
+        bitrot_num: 0u32,
+        bitrot_den: 1u32,
+        crash_persist_num: 1u32,
+        crash_persist_den: 2u32,
+        torn_num: 1u32,
+        torn_den: 4u32,
+        completion_ticks_min: 1u64,
+        completion_ticks_max: 5u64,
+    }
+}
+
+pub fn StorageConfig.validate(config: StorageConfig) {
+    assert config.sector_count > 0u32
+    assert config.sector_count <= STORAGE_SECTORS_MAX
+    assert config.dirty_writes_max > 0u32
+    assert config.dirty_writes_max <= DIRTY_WRITES_MAX
+    assert config.eio_den > 0u32
+    assert config.eio_num <= config.eio_den
+    assert config.misdirected_den > 0u32
+    assert config.misdirected_num <= config.misdirected_den
+    assert config.bitrot_den > 0u32
+    assert config.bitrot_num <= config.bitrot_den
+    assert config.crash_persist_den > 0u32
+    assert config.crash_persist_num <= config.crash_persist_den
+    assert config.torn_den > 0u32
+    assert config.torn_num <= config.torn_den
+    assert config.completion_ticks_min < config.completion_ticks_max
+}
+
+@derive(Copy, Eq, Show)
+pub enum StorageError {
+    InvalidSector,
+    BadSize,
+    DirtyFull,
+    PendingFull,
+    Eio,
+    ChecksumMismatch,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StorageCompletion {
+    pub seq: u64,
+    pub sector: u32,
+    pub ok: bool,
+    pub error: Option<StorageError>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CrashReport {
+    pub persisted: u64,
+    pub lost: u64,
+    pub torn: u64,
+}
+
+pub struct SimStorage {
+    prng: Prng,
+    config: StorageConfig,
+    durable: Vec<u8>,
+    durable_checksum: Vec<u64>,
+    dirty_sectors: Vec<u32>,
+    dirty_checksums: Vec<u64>,
+    dirty_data: Vec<u8>,
+    pending_active: Vec<u8>,
+    pending_seq: Vec<u64>,
+    pending_sector: Vec<u32>,
+    pending_due: Vec<u64>,
+    pending_checksum: Vec<u64>,
+    pending_data: Vec<u8>,
+    next_seq: u64,
+}
+
+fn zero_sector_checksum() -> u64 {
+    let zero = Vec.filled<u8>(STORAGE_SECTOR_BYTES.to_u64(), 0u8)
+    hema.core.checksum64(zero.view_of())
+}
+
+pub fn SimStorage.new(seed: u64, config: StorageConfig) -> SimStorage {
+    config.validate()
+    let sectors = config.sector_count.to_u64()
+    let sector_bytes = STORAGE_SECTOR_BYTES.to_u64()
+    let dirty_cap = config.dirty_writes_max.to_u64()
+    let pending = STORAGE_PENDING_MAX.to_u64()
+    let zero_sum = zero_sector_checksum()
+    SimStorage {
+        prng: Prng.new(seed),
+        config: config,
+        durable: Vec.zeroed_u8(sectors * sector_bytes),
+        durable_checksum: Vec.filled<u64>(sectors, zero_sum),
+        dirty_sectors: Vec.with_capacity<u32>(dirty_cap),
+        dirty_checksums: Vec.with_capacity<u64>(dirty_cap),
+        dirty_data: Vec.zeroed_u8(dirty_cap * sector_bytes),
+        pending_active: Vec.filled<u8>(pending, 0u8),
+        pending_seq: Vec.filled<u64>(pending, 0u64),
+        pending_sector: Vec.filled<u32>(pending, 0u32),
+        pending_due: Vec.filled<u64>(pending, 0u64),
+        pending_checksum: Vec.filled<u64>(pending, 0u64),
+        pending_data: Vec.zeroed_u8(pending * sector_bytes),
+        next_seq: 1u64,
+    }
+}
+
+pub fn SimStorage.sector_count(sim: SimStorage) -> u32 {
+    sim.config.sector_count
+}
+
+pub fn SimStorage.dirty_count(sim: SimStorage) -> u64 {
+    sim.dirty_sectors.len()
+}
+
+pub fn SimStorage.pending_count(sim: SimStorage) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sim.pending_active.len() {
+        if sim.pending_active[i] != 0u8 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+fn storage_maybe_eio(mut sim: SimStorage) -> bool {
+    if sim.config.eio_num == 0u32 {
+        return false
+    }
+    sim.prng.chance(sim.config.eio_num, sim.config.eio_den)
+}
+
+fn storage_misdirect(mut sim: SimStorage, sector: u32) -> u32 {
+    if sim.config.misdirected_num == 0u32 {
+        return sector
+    }
+    if !sim.prng.chance(sim.config.misdirected_num, sim.config.misdirected_den) {
+        return sector
+    }
+    (sector + 1u32) % sim.config.sector_count
+}
+
+fn storage_copy_sector(src: Vec<u8>, src_off: u64, mut dst: Vec<u8>, dst_off: u64) {
+    let i: u64 = 0u64
+    while i < STORAGE_SECTOR_BYTES.to_u64() {
+        dst[dst_off + i] = src[src_off + i]
+        i = i + 1u64
+    }
+}
+
+fn storage_copy_slice(src: [u8], mut dst: Vec<u8>, dst_off: u64) {
+    let i: u64 = 0u64
+    while i < STORAGE_SECTOR_BYTES.to_u64() {
+        dst[dst_off + i] = src[i]
+        i = i + 1u64
+    }
+}
+
+/// Append a sector write to the dirty buffer; the sector image is not durable
+/// until `fsync`.
+pub fn SimStorage.write_sector(
+    mut sim: SimStorage,
+    sector: u32,
+    data: [u8],
+) -> Result<(), StorageError> {
+    if sector >= sim.config.sector_count {
+        return .Err(.InvalidSector)
+    }
+    if data.len() != STORAGE_SECTOR_BYTES.to_u64() {
+        return .Err(.BadSize)
+    }
+    if storage_maybe_eio(mut sim) {
+        return .Err(.Eio)
+    }
+    let target = storage_misdirect(mut sim, sector)
+    let dirty_cap = sim.config.dirty_writes_max.to_u64()
+    let used = sim.dirty_sectors.len()
+    if used >= dirty_cap {
+        return .Err(.DirtyFull)
+    }
+    let sum = hema.core.checksum64(data)
+    let off = used * STORAGE_SECTOR_BYTES.to_u64()
+    storage_copy_slice(data, mut sim.dirty_data, off)
+    let view = sim.dirty_data.slice_mut(off, off + STORAGE_SECTOR_BYTES.to_u64())
+    assert hema.core.checksum64(view) == sum
+    sim.dirty_sectors.push(target)
+    sim.dirty_checksums.push(sum)
+    .Ok(())
+}
+
+/// Flush every dirty write into the durable sector image in order.
+pub fn SimStorage.fsync(mut sim: SimStorage) -> u64 {
+    let count = sim.dirty_sectors.len()
+    let i: u64 = 0u64
+    while i < count {
+        let sector = sim.dirty_sectors[i]
+        let src_off = i * STORAGE_SECTOR_BYTES.to_u64()
+        let dst_off = sector.to_u64() * STORAGE_SECTOR_BYTES.to_u64()
+        storage_copy_sector(sim.dirty_data, src_off, mut sim.durable, dst_off)
+        sim.durable_checksum[sector.to_u64()] = sim.dirty_checksums[i]
+        i = i + 1u64
+    }
+    sim.dirty_sectors.clear()
+    sim.dirty_checksums.clear()
+    count
+}
+
+fn storage_flip_bit(mut sim: SimStorage, in_dirty: bool, off: u64) {
+    let byte_index = sim.prng.range_u64(0u64, STORAGE_SECTOR_BYTES.to_u64())
+    let bit_index = sim.prng.range_u64(0u64, 8u64).to_u32()
+    let mask = (1u32 << bit_index).to_u8()
+    let pos = off + byte_index
+    if in_dirty {
+        let old = sim.dirty_data[pos]
+        sim.dirty_data[pos] = old ^ mask
+    } else {
+        let old = sim.durable[pos]
+        sim.durable[pos] = old ^ mask
+    }
+}
+
+/// Read the newest visible sector (dirty overlay if present, else durable),
+/// verify its checksum immediately, and fail closed on EIO/bitrot.
+pub fn SimStorage.read_sector(
+    mut sim: SimStorage,
+    sector: u32,
+    mut out: std.bytes.Bytes,
+) -> Result<(), StorageError> {
+    if sector >= sim.config.sector_count {
+        return .Err(.InvalidSector)
+    }
+    out.clear()
+    if storage_maybe_eio(mut sim) {
+        return .Err(.Eio)
+    }
+    let in_dirty: bool = false
+    let dirty_index: u64 = 0u64
+    let check = sim.dirty_sectors.len()
+    while check > 0u64 {
+        check = check - 1u64
+        if sim.dirty_sectors[check] == sector {
+            in_dirty = true
+            dirty_index = check
+            break
+        }
+    }
+    let expected = if in_dirty {
+        sim.dirty_checksums[dirty_index]
+    } else {
+        sim.durable_checksum[sector.to_u64()]
+    }
+    let off = if in_dirty {
+        dirty_index * STORAGE_SECTOR_BYTES.to_u64()
+    } else {
+        sector.to_u64() * STORAGE_SECTOR_BYTES.to_u64()
+    }
+    if sim.config.bitrot_num > 0u32 {
+        if sim.prng.chance(sim.config.bitrot_num, sim.config.bitrot_den) {
+            storage_flip_bit(mut sim, in_dirty, off)
+        }
+    }
+    let i: u64 = 0u64
+    while i < STORAGE_SECTOR_BYTES.to_u64() {
+        let b = if in_dirty {
+            sim.dirty_data[off + i]
+        } else {
+            sim.durable[off + i]
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    let actual = hema.core.checksum64(out.view_of())
+    if actual != expected {
+        return .Err(.ChecksumMismatch)
+    }
+    .Ok(())
+}
+
+/// Schedule an asynchronous sector write; completion order is driven by
+/// PRNG-derived completion ticks, not submission order.
+pub fn SimStorage.submit_write(
+    mut sim: SimStorage,
+    sector: u32,
+    data: [u8],
+    now_tick: u64,
+) -> Result<u64, StorageError> {
+    if sector >= sim.config.sector_count {
+        return .Err(.InvalidSector)
+    }
+    if data.len() != STORAGE_SECTOR_BYTES.to_u64() {
+        return .Err(.BadSize)
+    }
+    if storage_maybe_eio(mut sim) {
+        return .Err(.Eio)
+    }
+    let target = storage_misdirect(mut sim, sector)
+    let slot_i: u32 = 0u32
+    let slot = loop {
+        if slot_i >= STORAGE_PENDING_MAX {
+            return .Err(.PendingFull)
+        }
+        let idx = slot_i.to_u64()
+        if sim.pending_active[idx] == 0u8 {
+            break slot_i
+        }
+        slot_i = slot_i + 1u32
+    }
+    let idx = slot.to_u64()
+    let sum = hema.core.checksum64(data)
+    let off = idx * STORAGE_SECTOR_BYTES.to_u64()
+    storage_copy_slice(data, mut sim.pending_data, off)
+    let view = sim.pending_data.slice_mut(off, off + STORAGE_SECTOR_BYTES.to_u64())
+    assert hema.core.checksum64(view) == sum
+    let latency = sim.prng.range_u64(
+        sim.config.completion_ticks_min,
+        sim.config.completion_ticks_max,
+    )
+    let seq = sim.next_seq
+    sim.next_seq = seq + 1u64
+    sim.pending_active[idx] = 1u8
+    sim.pending_seq[idx] = seq
+    sim.pending_sector[idx] = target
+    sim.pending_due[idx] = now_tick + latency
+    sim.pending_checksum[idx] = sum
+    .Ok(seq)
+}
+
+/// Complete the earliest-due pending write if its tick has arrived.
+pub fn SimStorage.poll_completion(mut sim: SimStorage, now_tick: u64) -> Option<StorageCompletion> {
+    let found: bool = false
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sim.pending_active.len() {
+        if sim.pending_active[i] != 0u8 {
+            if !found
+                || sim.pending_due[i] < sim.pending_due[best]
+                || (sim.pending_due[i] == sim.pending_due[best]
+                    && sim.pending_seq[i] < sim.pending_seq[best]) {
+                best = i
+                found = true
+            }
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return .None
+    }
+    if sim.pending_due[best] > now_tick {
+        return .None
+    }
+    sim.pending_active[best] = 0u8
+    let seq = sim.pending_seq[best]
+    let sector = sim.pending_sector[best]
+    let dirty_cap = sim.config.dirty_writes_max.to_u64()
+    if sim.dirty_sectors.len() >= dirty_cap {
+        return .Some(StorageCompletion {
+            seq: seq,
+            sector: sector,
+            ok: false,
+            error: .Some(.DirtyFull),
+        })
+    }
+    let dirty_idx = sim.dirty_sectors.len()
+    let src_off = best * STORAGE_SECTOR_BYTES.to_u64()
+    let dst_off = dirty_idx * STORAGE_SECTOR_BYTES.to_u64()
+    storage_copy_sector(sim.pending_data, src_off, mut sim.dirty_data, dst_off)
+    sim.dirty_sectors.push(sector)
+    sim.dirty_checksums.push(sim.pending_checksum[best])
+    .Some(StorageCompletion {
+        seq: seq,
+        sector: sector,
+        ok: true,
+        error: .None,
+    })
+}
+
+/// Simulate power loss: durable image survives, a PRNG subset of dirty writes
+/// persists (with optional half-sector tearing), and pending async writes and
+/// all remaining dirty writes vanish.
+pub fn SimStorage.crash(mut sim: SimStorage) -> CrashReport {
+    let persisted: u64 = 0u64
+    let lost: u64 = 0u64
+    let torn: u64 = 0u64
+    let count = sim.dirty_sectors.len()
+    let half = STORAGE_SECTOR_BYTES.to_u64() / 2u64
+    let i: u64 = 0u64
+    while i < count {
+        let sector = sim.dirty_sectors[i]
+        let src_off = i * STORAGE_SECTOR_BYTES.to_u64()
+        let dst_off = sector.to_u64() * STORAGE_SECTOR_BYTES.to_u64()
+        let keep = if sim.config.crash_persist_num == 0u32 {
+            false
+        } else {
+            sim.prng.chance(sim.config.crash_persist_num, sim.config.crash_persist_den)
+        }
+        if !keep {
+            lost = lost + 1u64
+        } else {
+            let is_torn = if sim.config.torn_num == 0u32 {
+                false
+            } else {
+                sim.prng.chance(sim.config.torn_num, sim.config.torn_den)
+            }
+            if is_torn {
+                // First half gets the new data; the second half keeps old data,
+                // but the full-write checksum remains so a read detects the tear.
+                let j: u64 = 0u64
+                while j < half {
+                    sim.durable[dst_off + j] = sim.dirty_data[src_off + j]
+                    j = j + 1u64
+                }
+                sim.durable_checksum[sector.to_u64()] = sim.dirty_checksums[i]
+                torn = torn + 1u64
+            } else {
+                storage_copy_sector(sim.dirty_data, src_off, mut sim.durable, dst_off)
+                sim.durable_checksum[sector.to_u64()] = sim.dirty_checksums[i]
+                persisted = persisted + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    sim.dirty_sectors.clear()
+    sim.dirty_checksums.clear()
+    let p: u64 = 0u64
+    while p < sim.pending_active.len() {
+        sim.pending_active[p] = 0u8
+        p = p + 1u64
+    }
+    CrashReport {
+        persisted: persisted,
+        lost: lost,
+        torn: torn,
+    }
+}
