@@ -109,7 +109,7 @@ tigerblood/
 | Slice | Deliverable | Acceptance Criteria |
 |---|---|---|
 | **W5.1 Swarm Testing (`SimConfig`)** | Derive per-seed fault probability regimes, partition styles, latency shapes, crash rates, cluster size from root `seed: u64` within named `MIN`/`MAX` bounds. | Every seed prints derived `SimConfig` on failure; same seed yields byte-identical `SimConfig` and final hash. |
-| **W5.2 Spike: Arena/Linear Hardening** | Evaluate `std.mem.Arena` per-node crash isolation in a `provide` block and `linear` tokens for pool leases/transactions. | Written decision note: adopt only if multi-file `blood check` (0 diagnostics), `blood lint` (0 findings), and 1,000-seed sweep pass with no regressions; otherwise keep explicit `u32` slots. |
+| **W5.2 Spike: Arena/Linear Hardening** | Evaluate `std.mem.Arena` per-node crash isolation in a `provide` block and `linear` tokens for pool leases/transactions. | Written decision note: adopt only if multi-file `blood check` (0 diagnostics), `blood lint` (0 findings), and 1,000-seed sweep pass with no regressions; otherwise keep explicit `u32` slots. **Decision: not adopted — `region {}` was removed in Blood 0.0.28 and no algebraic effect wrapper syntax exists; see `docs/SPIKE_REGION_EFFECTS.md`.** |
 
 ---
 
