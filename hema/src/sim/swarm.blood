@@ -1,0 +1,276 @@
+// Seed-derived VOPR swarm configuration.
+//
+// SimConfig derives fault probabilities, partition style, crash cadence,
+// cluster size, storage fault rates, and clock skew bounds from the root seed
+// within named MIN/MAX bounds. All choices are integer/PRNG-only so the same
+// seed always produces the exact same SimConfig bytes.
+namespace hema.sim
+
+pub const SIM_CLUSTER_SIZE_MIN: u32 = 5
+pub const SIM_CLUSTER_SIZE_MAX: u32 = hema.core.NODES_MAX
+
+pub const SIM_DROP_DEN: u32 = 16
+pub const SIM_DROP_MAX: u32 = 3
+pub const SIM_DUPLICATE_DEN: u32 = 16
+pub const SIM_DUPLICATE_MAX: u32 = 2
+pub const SIM_REORDER_DEN: u32 = 16
+pub const SIM_REORDER_MAX: u32 = 6
+pub const SIM_LATENCY_TICKS_MIN: u64 = 1
+pub const SIM_LATENCY_TICKS_MAX: u64 = 6
+pub const SIM_REORDER_EXTRA_TICKS_MIN: u64 = 1
+pub const SIM_REORDER_EXTRA_TICKS_MAX: u64 = 5
+pub const SIM_BITFLIP_DEN: u32 = 32
+pub const SIM_BITFLIP_MAX: u32 = 1
+pub const SIM_PARTITION_DEN: u32 = 64
+pub const SIM_PARTITION_MAX: u32 = 6
+pub const SIM_CRASH_DEN: u32 = 64
+pub const SIM_CRASH_MAX: u32 = 4
+pub const SIM_RESTART_DEN: u32 = 64
+pub const SIM_RESTART_MAX: u32 = 6
+
+pub const SIM_STORAGE_EIO_DEN: u32 = 32
+pub const SIM_STORAGE_EIO_MAX: u32 = 2
+pub const SIM_STORAGE_MISDIRECTED_DEN: u32 = 32
+pub const SIM_STORAGE_MISDIRECTED_MAX: u32 = 2
+pub const SIM_STORAGE_BITROT_DEN: u32 = 32
+pub const SIM_STORAGE_BITROT_MAX: u32 = 2
+pub const SIM_STORAGE_TORN_DEN: u32 = 16
+pub const SIM_STORAGE_TORN_MAX: u32 = 4
+pub const SIM_STORAGE_PERSIST_DEN: u32 = 8
+pub const SIM_STORAGE_PERSIST_MIN: u32 = 2
+pub const SIM_STORAGE_PERSIST_MAX: u32 = 8
+
+pub const SIM_CLOCK_DRIFT_PPM_MIN: i32 = 0
+pub const SIM_CLOCK_DRIFT_PPM_MAX: i32 = 50_000
+pub const SIM_CLOCK_JUMP_NS_MIN: i64 = 0
+pub const SIM_CLOCK_JUMP_NS_MAX: i64 = 100_000_000
+
+@derive(Eq, Show)
+pub struct SimConfig {
+    pub seed: u64,
+    pub cluster_size: u32,
+    pub drop_num: u32,
+    pub drop_den: u32,
+    pub duplicate_num: u32,
+    pub duplicate_den: u32,
+    pub reorder_num: u32,
+    pub reorder_den: u32,
+    pub latency_ticks_min: u64,
+    pub latency_ticks_max: u64,
+    pub reorder_extra_ticks: u64,
+    pub bitflip_num: u32,
+    pub bitflip_den: u32,
+    pub partition_style: PartitionStyle,
+    pub partition_num: u32,
+    pub partition_den: u32,
+    pub crash_num: u32,
+    pub crash_den: u32,
+    pub restart_num: u32,
+    pub restart_den: u32,
+    pub storage_eio_num: u32,
+    pub storage_eio_den: u32,
+    pub storage_misdirected_num: u32,
+    pub storage_misdirected_den: u32,
+    pub storage_bitrot_num: u32,
+    pub storage_bitrot_den: u32,
+    pub storage_torn_num: u32,
+    pub storage_torn_den: u32,
+    pub storage_persist_num: u32,
+    pub storage_persist_den: u32,
+    pub clock_drift_ppm_max: i32,
+    pub clock_jump_ns_max: i64,
+}
+
+fn sim_range_u64(mut prng: Prng, lo: u64, hi: u64) -> u64 {
+    assert lo <= hi
+    if lo == hi {
+        return lo
+    }
+    prng.range_u64(lo, hi + 1u64)
+}
+
+fn sim_range_i64(mut prng: Prng, lo: i64, hi: i64) -> i64 {
+    assert lo <= hi
+    if lo == hi {
+        return lo
+    }
+    let span = (hi - lo + 1i64).to_u64()
+    lo + prng.range_u64(0u64, span).to_i64()
+}
+
+pub fn SimConfig.derive(seed: u64) -> SimConfig {
+    let prng = Prng.new(seed ^ 0xA24BAED4963EE407u64)
+    let cluster_size = sim_range_u64(
+        mut prng,
+        SIM_CLUSTER_SIZE_MIN.to_u64(),
+        SIM_CLUSTER_SIZE_MAX.to_u64(),
+    ).to_u32()
+    let drop_num = sim_range_u64(mut prng, 0u64, SIM_DROP_MAX.to_u64()).to_u32()
+    let duplicate_num = sim_range_u64(mut prng, 0u64, SIM_DUPLICATE_MAX.to_u64()).to_u32()
+    let reorder_num = sim_range_u64(mut prng, 0u64, SIM_REORDER_MAX.to_u64()).to_u32()
+    let latency_min = sim_range_u64(
+        mut prng,
+        SIM_LATENCY_TICKS_MIN,
+        SIM_LATENCY_TICKS_MAX - 1u64,
+    )
+    let latency_max = sim_range_u64(
+        mut prng,
+        latency_min + 1u64,
+        SIM_LATENCY_TICKS_MAX,
+    )
+    let reorder_extra = sim_range_u64(
+        mut prng,
+        SIM_REORDER_EXTRA_TICKS_MIN,
+        SIM_REORDER_EXTRA_TICKS_MAX,
+    )
+    let bitflip_num = sim_range_u64(mut prng, 0u64, SIM_BITFLIP_MAX.to_u64()).to_u32()
+    let style_roll = sim_range_u64(mut prng, 0u64, 1u64)
+    let partition_style = if style_roll == 0u64 {
+        PartitionStyle.Symmetric
+    } else {
+        PartitionStyle.Asymmetric
+    }
+    let partition_num = sim_range_u64(mut prng, 0u64, SIM_PARTITION_MAX.to_u64()).to_u32()
+    let crash_num = sim_range_u64(mut prng, 0u64, SIM_CRASH_MAX.to_u64()).to_u32()
+    let restart_num = sim_range_u64(mut prng, 0u64, SIM_RESTART_MAX.to_u64()).to_u32()
+    let storage_eio_num = sim_range_u64(
+        mut prng,
+        0u64,
+        SIM_STORAGE_EIO_MAX.to_u64(),
+    ).to_u32()
+    let storage_misdirected_num = sim_range_u64(
+        mut prng,
+        0u64,
+        SIM_STORAGE_MISDIRECTED_MAX.to_u64(),
+    ).to_u32()
+    let storage_bitrot_num = sim_range_u64(
+        mut prng,
+        0u64,
+        SIM_STORAGE_BITROT_MAX.to_u64(),
+    ).to_u32()
+    let storage_torn_num = sim_range_u64(
+        mut prng,
+        0u64,
+        SIM_STORAGE_TORN_MAX.to_u64(),
+    ).to_u32()
+    let storage_persist_num = sim_range_u64(
+        mut prng,
+        SIM_STORAGE_PERSIST_MIN.to_u64(),
+        SIM_STORAGE_PERSIST_MAX.to_u64(),
+    ).to_u32()
+    let clock_drift_ppm_max = sim_range_u64(
+        mut prng,
+        SIM_CLOCK_DRIFT_PPM_MIN.to_u64(),
+        SIM_CLOCK_DRIFT_PPM_MAX.to_u64(),
+    ).to_i32()
+    let clock_jump_ns_max = sim_range_i64(
+        mut prng,
+        SIM_CLOCK_JUMP_NS_MIN,
+        SIM_CLOCK_JUMP_NS_MAX,
+    )
+    let cfg = SimConfig {
+        seed: seed,
+        cluster_size: cluster_size,
+        drop_num: drop_num,
+        drop_den: SIM_DROP_DEN,
+        duplicate_num: duplicate_num,
+        duplicate_den: SIM_DUPLICATE_DEN,
+        reorder_num: reorder_num,
+        reorder_den: SIM_REORDER_DEN,
+        latency_ticks_min: latency_min,
+        latency_ticks_max: latency_max,
+        reorder_extra_ticks: reorder_extra,
+        bitflip_num: bitflip_num,
+        bitflip_den: SIM_BITFLIP_DEN,
+        partition_style: partition_style,
+        partition_num: partition_num,
+        partition_den: SIM_PARTITION_DEN,
+        crash_num: crash_num,
+        crash_den: SIM_CRASH_DEN,
+        restart_num: restart_num,
+        restart_den: SIM_RESTART_DEN,
+        storage_eio_num: storage_eio_num,
+        storage_eio_den: SIM_STORAGE_EIO_DEN,
+        storage_misdirected_num: storage_misdirected_num,
+        storage_misdirected_den: SIM_STORAGE_MISDIRECTED_DEN,
+        storage_bitrot_num: storage_bitrot_num,
+        storage_bitrot_den: SIM_STORAGE_BITROT_DEN,
+        storage_torn_num: storage_torn_num,
+        storage_torn_den: SIM_STORAGE_TORN_DEN,
+        storage_persist_num: storage_persist_num,
+        storage_persist_den: SIM_STORAGE_PERSIST_DEN,
+        clock_drift_ppm_max: clock_drift_ppm_max,
+        clock_jump_ns_max: clock_jump_ns_max,
+    }
+    cfg.validate()
+    cfg
+}
+
+pub fn SimConfig.validate(config: SimConfig) {
+    assert config.cluster_size >= SIM_CLUSTER_SIZE_MIN
+    assert config.cluster_size <= SIM_CLUSTER_SIZE_MAX
+    assert config.drop_den > 0u32
+    assert config.drop_num <= config.drop_den
+    assert config.duplicate_den > 0u32
+    assert config.duplicate_num <= config.duplicate_den
+    assert config.reorder_den > 0u32
+    assert config.reorder_num <= config.reorder_den
+    assert config.latency_ticks_min < config.latency_ticks_max
+    assert config.bitflip_den > 0u32
+    assert config.bitflip_num <= config.bitflip_den
+    assert config.partition_den > 0u32
+    assert config.partition_num <= config.partition_den
+    assert config.crash_den > 0u32
+    assert config.crash_num <= config.crash_den
+    assert config.restart_den > 0u32
+    assert config.restart_num <= config.restart_den
+    assert config.storage_eio_den > 0u32
+    assert config.storage_eio_num <= config.storage_eio_den
+    assert config.storage_misdirected_den > 0u32
+    assert config.storage_misdirected_num <= config.storage_misdirected_den
+    assert config.storage_bitrot_den > 0u32
+    assert config.storage_bitrot_num <= config.storage_bitrot_den
+    assert config.storage_torn_den > 0u32
+    assert config.storage_torn_num <= config.storage_torn_den
+    assert config.storage_persist_den > 0u32
+    assert config.storage_persist_num <= config.storage_persist_den
+    assert config.clock_drift_ppm_max >= SIM_CLOCK_DRIFT_PPM_MIN
+    assert config.clock_drift_ppm_max <= SIM_CLOCK_DRIFT_PPM_MAX
+    assert config.clock_jump_ns_max >= SIM_CLOCK_JUMP_NS_MIN
+    assert config.clock_jump_ns_max <= SIM_CLOCK_JUMP_NS_MAX
+}
+
+pub fn SimConfig.network_config(config: SimConfig) -> NetworkConfig {
+    NetworkConfig {
+        drop_num: config.drop_num,
+        drop_den: config.drop_den,
+        duplicate_num: config.duplicate_num,
+        duplicate_den: config.duplicate_den,
+        reorder_num: config.reorder_num,
+        reorder_den: config.reorder_den,
+        latency_ticks_min: config.latency_ticks_min,
+        latency_ticks_max: config.latency_ticks_max,
+        reorder_extra_ticks: config.reorder_extra_ticks,
+        bitflip_num: config.bitflip_num,
+        bitflip_den: config.bitflip_den,
+    }
+}
+
+pub fn SimConfig.storage_config(config: SimConfig) -> StorageConfig {
+    StorageConfig {
+        sector_count: 4u32,
+        dirty_writes_max: DIRTY_WRITES_MAX,
+        eio_num: config.storage_eio_num,
+        eio_den: config.storage_eio_den,
+        misdirected_num: config.storage_misdirected_num,
+        misdirected_den: config.storage_misdirected_den,
+        bitrot_num: config.storage_bitrot_num,
+        bitrot_den: config.storage_bitrot_den,
+        crash_persist_num: config.storage_persist_num,
+        crash_persist_den: config.storage_persist_den,
+        torn_num: config.storage_torn_num,
+        torn_den: config.storage_torn_den,
+        completion_ticks_min: 1u64,
+        completion_ticks_max: 5u64,
+    }
+}

@@ -1,6 +1,10 @@
 namespace hema_sim.sim
 
 test "simulation converges with faults for fixed seed" {
+    let cfg_a = hema.sim.SimConfig.derive(7u64)
+    let cfg_b = hema.sim.SimConfig.derive(7u64)
+    assert cfg_a == cfg_b
+    cfg_a.validate()
     let s1 = run(7u64, 60u64)?
     assert s1.seed == 7u64
     assert s1.requests_checked == 60u64

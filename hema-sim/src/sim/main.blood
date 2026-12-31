@@ -12,6 +12,8 @@ fn print_failure(seed: u64, f: SimFailure) needs { std.sys.Stdio } {
     msg.push(hema.sim.format_u64(f.tick))
     msg.push(" violation=")
     msg.push(std.text.show(f.violation))
+    msg.push(" config=")
+    msg.push(std.text.show(hema.sim.SimConfig.derive(seed)))
     std.sys.Stdio.eprintln(msg)
 }
 

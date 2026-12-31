@@ -1,0 +1,92 @@
+namespace hema.sim
+
+test "sim config derive is deterministic and validates" {
+    let a = SimConfig.derive(1234u64)
+    let b = SimConfig.derive(1234u64)
+    assert a == b
+    a.validate()
+    let c = SimConfig.derive(1235u64)
+    assert a != c
+    assert a.seed == 1234u64
+}
+
+test "sim config seeds explore distinct bounded fault regimes" {
+    let cluster_mask: u32 = 0u32
+    let saw_symmetric: bool = false
+    let saw_asymmetric: bool = false
+    let saw_drop: bool = false
+    let saw_duplicate: bool = false
+    let saw_reorder: bool = false
+    let saw_bitflip: bool = false
+    let saw_partition: bool = false
+    let saw_crash: bool = false
+    let saw_restart: bool = false
+    let saw_storage_fault: bool = false
+    let saw_clock_skew: bool = false
+    let seed: u64 = 0u64
+    while seed < 64u64 {
+        let cfg = SimConfig.derive(seed)
+        cfg.validate()
+        cluster_mask = cluster_mask | (1u32 << (cfg.cluster_size - SIM_CLUSTER_SIZE_MIN))
+        if cfg.partition_style == .Symmetric {
+            saw_symmetric = true
+        } else {
+            saw_asymmetric = true
+        }
+        if cfg.drop_num > 0u32 {
+            saw_drop = true
+        }
+        if cfg.duplicate_num > 0u32 {
+            saw_duplicate = true
+        }
+        if cfg.reorder_num > 0u32 {
+            saw_reorder = true
+        }
+        if cfg.bitflip_num > 0u32 {
+            saw_bitflip = true
+        }
+        if cfg.partition_num > 0u32 {
+            saw_partition = true
+        }
+        if cfg.crash_num > 0u32 {
+            saw_crash = true
+        }
+        if cfg.restart_num > 0u32 {
+            saw_restart = true
+        }
+        if cfg.storage_eio_num > 0u32
+            || cfg.storage_misdirected_num > 0u32
+            || cfg.storage_bitrot_num > 0u32
+            || cfg.storage_torn_num > 0u32
+        {
+            saw_storage_fault = true
+        }
+        if cfg.clock_drift_ppm_max > 0i32 || cfg.clock_jump_ns_max > 0i64 {
+            saw_clock_skew = true
+        }
+        let net = cfg.network_config()
+        assert net.drop_num == cfg.drop_num
+        assert net.duplicate_num == cfg.duplicate_num
+        assert net.reorder_num == cfg.reorder_num
+        assert net.bitflip_num == cfg.bitflip_num
+        let storage = cfg.storage_config()
+        assert storage.eio_num == cfg.storage_eio_num
+        assert storage.misdirected_num == cfg.storage_misdirected_num
+        assert storage.bitrot_num == cfg.storage_bitrot_num
+        assert storage.crash_persist_num == cfg.storage_persist_num
+        seed = seed + 1u64
+    }
+    assert cluster_mask != 0u32
+    assert (cluster_mask & (cluster_mask - 1u32)) != 0u32
+    assert saw_symmetric
+    assert saw_asymmetric
+    assert saw_drop
+    assert saw_duplicate
+    assert saw_reorder
+    assert saw_bitflip
+    assert saw_partition
+    assert saw_crash
+    assert saw_restart
+    assert saw_storage_fault
+    assert saw_clock_skew
+}

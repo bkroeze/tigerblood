@@ -26,20 +26,6 @@ pub struct SimSummary {
     pub valid_accepted: u64,
 }
 
-fn chaos_network_config() -> hema.sim.NetworkConfig {
-    hema.sim.NetworkConfig {
-        drop_num: 1u32,
-        drop_den: 8u32,
-        duplicate_num: 1u32,
-        duplicate_den: 16u32,
-        reorder_num: 1u32,
-        reorder_den: 4u32,
-        latency_ticks_min: 1u64,
-        latency_ticks_max: 5u64,
-        reorder_extra_ticks: 3u64,
-    }
-}
-
 fn should_call_node(kind: RequestKind) -> bool {
     match kind {
         .Valid => true,
@@ -51,8 +37,10 @@ fn should_call_node(kind: RequestKind) -> bool {
     }
 }
 
-fn encode_message(msg: hema_sim.core.ToyMessage) -> [u8; 16] {
-    let buf: [u8; 16] = [0u8; 16]
+const MESSAGE_BYTES: u32 = 24
+
+fn encode_message(msg: hema_sim.core.ToyMessage) -> [u8; 24] {
+    let buf: [u8; 24] = [0u8; 24]
     let i: u64 = 0u64
     while i < 8u64 {
         let shift = (7u64 - i) * 8u64
@@ -60,11 +48,27 @@ fn encode_message(msg: hema_sim.core.ToyMessage) -> [u8; 16] {
         buf[i + 8u64] = ((msg.value >> shift) & 0xFFu64).to_u8()
         i = i + 1u64
     }
+    let sum = hema.core.checksum64(buf[0u64..16u64])
+    let j: u64 = 0u64
+    while j < 8u64 {
+        let shift = (7u64 - j) * 8u64
+        buf[16u64 + j] = ((sum >> shift) & 0xFFu64).to_u8()
+        j = j + 1u64
+    }
     buf
 }
 
 fn decode_message(bytes: [u8]) -> Option<hema_sim.core.ToyMessage> {
-    if bytes.len() != 16u64 {
+    if bytes.len() != MESSAGE_BYTES.to_u64() {
+        return .None
+    }
+    let expected: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 8u64 {
+        expected = (expected << 8u64) | bytes[16u64 + j].to_u64()
+        j = j + 1u64
+    }
+    if hema.core.checksum64(bytes[0u64..16u64]) != expected {
         return .None
     }
     let op_id: u64 = 0u64
@@ -82,13 +86,14 @@ fn gossip(
     mut network: hema.sim.PacketSimulator,
     mut events: hema.sim.EventQueue,
     mut prng: hema.sim.Prng,
+    node_count: u32,
     tick: u64,
     from: u32,
     msg: hema_sim.core.ToyMessage,
 ) {
     let buf = encode_message(msg)
     let to: u32 = 0u32
-    while to < hema.core.NODES_MAX {
+    while to < node_count {
         if to != from {
             let _ = network.send(mut prng, mut events, tick, from, to, buf)
         }
@@ -113,9 +118,9 @@ fn deliver_due(
             if cluster.is_running(ev.to_node) {
                 let bytes = network.packet_view(ev.payload_slot)
                 let len = network.packet_len(ev.payload_slot)
-                if len == 16u32 && decode_message(bytes) is .Some(msg) {
+                if len == MESSAGE_BYTES && decode_message(bytes) is .Some(msg) {
                     if cluster.on_message(ev.to_node, msg) {
-                        gossip(mut network, mut events, mut prng, tick, ev.to_node, msg)
+                        gossip(mut network, mut events, mut prng, cluster.len().to_u32(), tick, ev.to_node, msg)
                     }
                 }
             }
@@ -135,7 +140,7 @@ fn process_request(
     tick: u64,
     req: WorkloadRequest,
 ) -> Result<(), CheckViolation> {
-    let target_valid = req.target_node < hema.core.NODES_MAX
+    let target_valid = req.target_node.to_u64() < cluster.len()
     let node_running = target_valid && cluster.is_running(req.target_node)
     let reply: Option<hema_sim.core.ToyMessage> = if node_running && should_call_node(req.kind) {
         cluster.on_request(req.target_node, req.op_id, req.value)
@@ -145,7 +150,7 @@ fn process_request(
     oracle.observe(req, node_running, reply)?
     if reply is .Some(msg) {
         if msg.op_id > 0u64 {
-            gossip(mut network, mut events, mut prng, tick, req.target_node, msg)
+            gossip(mut network, mut events, mut prng, cluster.len().to_u32(), tick, req.target_node, msg)
         }
     }
     .Ok(())
@@ -155,30 +160,36 @@ fn inject_chaos(
     mut cluster: Cluster,
     mut network: hema.sim.PacketSimulator,
     mut prng: hema.sim.Prng,
+    config: hema.sim.SimConfig,
 ) {
+    let node_count = cluster.len().to_u32()
     // Random partition open/close.
-    if prng.chance(1u32, 20u32) {
-        let a = prng.range_u64(0u64, hema.core.NODES_MAX.to_u64()).to_u32()
-        let step = prng.range_u64(1u64, hema.core.NODES_MAX.to_u64()).to_u32()
-        let b = (a + step) % hema.core.NODES_MAX
+    if prng.chance(config.partition_num, config.partition_den) {
+        let a = prng.range_u64(0u64, node_count.to_u64()).to_u32()
+        let step = prng.range_u64(1u64, node_count.to_u64()).to_u32()
+        let b = (a + step) % node_count
         let open = !network.link_is_open(a, b)
-        network.set_partition(a, b, open)
+        if config.partition_style == .Symmetric {
+            network.set_partition(a, b, open)
+        } else {
+            network.set_directed_partition(a, b, open)
+        }
     }
     // Random crash while keeping a quorum of running nodes.
-    if prng.chance(1u32, 25u32) {
+    if prng.chance(config.crash_num, config.crash_den) {
         if cluster.running_count() > 3u64 {
-            let cand = prng.range_u64(0u64, hema.core.NODES_MAX.to_u64()).to_u32()
+            let cand = prng.range_u64(0u64, node_count.to_u64()).to_u32()
             if cluster.is_running(cand) {
                 cluster.crash(cand)
             }
         }
     }
     // Random restart of a crashed node.
-    if prng.chance(1u32, 20u32) {
-        let start = prng.range_u64(0u64, hema.core.NODES_MAX.to_u64()).to_u32()
+    if prng.chance(config.restart_num, config.restart_den) {
+        let start = prng.range_u64(0u64, node_count.to_u64()).to_u32()
         let i: u32 = 0u32
-        while i < hema.core.NODES_MAX {
-            let id = (start + i) % hema.core.NODES_MAX
+        while i < node_count {
+            let id = (start + i) % node_count
             if !cluster.is_running(id) {
                 cluster.restart(id)
                 break
@@ -222,7 +233,7 @@ fn anti_entropy(
                     op_id: ev.arg,
                     value: node.state.durable.value,
                 }
-                gossip(mut network, mut events, mut prng, tick, ev.from_node, msg)
+                gossip(mut network, mut events, mut prng, cluster.len().to_u32(), tick, ev.from_node, msg)
             }
             idx = idx + 1u64
         }
@@ -241,19 +252,31 @@ pub fn run_with_injection(
     injection: Injection,
 ) -> Result<SimSummary, SimFailure> {
     hema.core.verify_static_invariants()
+    let sim_cfg = hema.sim.SimConfig.derive(seed)
     let prng = hema.sim.Prng.new(seed ^ 0xD1B54A32D192ED03u64)
     let workload = WorkloadGen.new(seed ^ 0x94D049BB133111EBu64)
     let events = hema.sim.EventQueue.new()
-    let network = hema.sim.PacketSimulator.new(chaos_network_config())
-    let cluster = Cluster.new()
+    let pool = hema.sim.PacketPoolConfig {
+        nodes_max: sim_cfg.cluster_size,
+        ..hema.sim.PacketPoolConfig.default()
+    }
+    let network = hema.sim.PacketSimulator.new_with_pool(
+        sim_cfg.network_config(),
+        pool,
+    )
+    let cluster = if sim_cfg.cluster_size == hema.core.NODES_MAX {
+        Cluster.new()
+    } else {
+        Cluster.with_nodes(sim_cfg.cluster_size)
+    }
     let oracle = Oracle.new()
     let tick: u64 = 0u64
     let events_processed: u64 = 0u64
 
     while tick < chaos_ticks {
         tick = tick + 1u64
-        inject_chaos(mut cluster, mut network, mut prng)
-        let req = workload.next(hema.core.NODES_MAX, cluster.crashed_mask())
+        inject_chaos(mut cluster, mut network, mut prng, sim_cfg)
+        let req = workload.next(cluster.len().to_u32(), cluster.crashed_mask())
         if process_request(
             mut cluster,
             mut network,

@@ -22,9 +22,16 @@ pub struct Cluster {
 }
 
 pub fn Cluster.new() -> Cluster {
-    let nodes = Vec.with_capacity<NodeSlot>(hema.core.NODES_MAX.to_u64())
+    Cluster.with_nodes(hema.core.NODES_MAX)
+}
+
+/// Build a cluster with `node_count` slots (bounded by NODES_MAX).
+pub fn Cluster.with_nodes(node_count: u32) -> Cluster {
+    assert node_count > 0u32
+    assert node_count <= hema.core.NODES_MAX
+    let nodes = Vec.with_capacity<NodeSlot>(node_count.to_u64())
     let i: u32 = 0u32
-    while i < hema.core.NODES_MAX {
+    while i < node_count {
         nodes.push(NodeSlot {
             node_id: i,
             status: .Running,
@@ -80,7 +87,7 @@ pub fn Cluster.node_view(cluster: Cluster, node_id: u32) -> Option<view NodeSlot
 
 /// Clean crash: wipes volatile state, preserves durable state.
 pub fn Cluster.crash(mut cluster: Cluster, node_id: u32) {
-    assert node_id < hema.core.NODES_MAX
+    assert node_id.to_u64() < cluster.nodes.len()
     let id = node_id.to_u64()
     let slot = cluster.nodes.slice_mut(id, id + 1u64)
     assert slot[0].status == .Running
@@ -96,7 +103,7 @@ pub fn Cluster.crash(mut cluster: Cluster, node_id: u32) {
 
 /// Restart a crashed node from durable state; increments restart_count.
 pub fn Cluster.restart(mut cluster: Cluster, node_id: u32) {
-    assert node_id < hema.core.NODES_MAX
+    assert node_id.to_u64() < cluster.nodes.len()
     let id = node_id.to_u64()
     let slot = cluster.nodes.slice_mut(id, id + 1u64)
     assert slot[0].status == .Crashed
@@ -124,7 +131,7 @@ pub fn Cluster.on_request(
     op_id: u64,
     value: u64,
 ) -> Option<hema_sim.core.ToyMessage> {
-    assert node_id < hema.core.NODES_MAX
+    assert node_id.to_u64() < cluster.nodes.len()
     let id = node_id.to_u64()
     let slot = cluster.nodes.slice_mut(id, id + 1u64)
     if slot[0].status == .Crashed {
@@ -139,7 +146,7 @@ pub fn Cluster.on_message(
     node_id: u32,
     msg: hema_sim.core.ToyMessage,
 ) -> bool {
-    assert node_id < hema.core.NODES_MAX
+    assert node_id.to_u64() < cluster.nodes.len()
     let id = node_id.to_u64()
     let slot = cluster.nodes.slice_mut(id, id + 1u64)
     if slot[0].status == .Crashed {
