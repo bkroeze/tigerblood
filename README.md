@@ -1,4 +1,12 @@
-# HEMA — Deterministic Simulation Testing in Blood
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/hema-tigerblood.svg">
+    <source media="(prefers-color-scheme: light)" srcset="images/hema-tigerblood-light.svg">
+    <img src="images/hema-tigerblood-light.svg" alt="HEMA — Tigerblood" width="100%">
+  </picture>
+</p>
+
+# <img src="images/tigerblood.svg" alt="Tigerblood icon" width="32"> HEMA — Deterministic Simulation Testing in Blood
 
 HEMA is a TigerBeetle-inspired deterministic simulation testing (DST) engine written in
 [Blood](https://github.com/anomalyco/blood) 0.0.28. It provides a host-free pure simulation
