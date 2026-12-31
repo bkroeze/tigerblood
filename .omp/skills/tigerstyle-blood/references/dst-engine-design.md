@@ -1,6 +1,6 @@
-# Designing a VOPR-Class DST Engine in Blood
+# Designing HEMA: A VOPR-Class DST Engine in Blood
 
-This document specifies the architecture, effect boundaries, fault models, checkers, and compiler prerequisites needed to build a TigerBeetle VOPR-style Deterministic Simulation Testing (DST) engine in Blood (`tigerblood`).
+This document specifies the architecture, effect boundaries, fault models, checkers, and compiler prerequisites needed to build **HEMA**, a TigerBeetle VOPR-style Deterministic Simulation Testing (DST) engine in Blood (repo: `tigerblood`).
 
 ---
 
@@ -78,7 +78,7 @@ Add these incrementally when your protocol actually exercises storage durability
 
 ---
 
-## 3. Recommended Repository Layout for `tigerblood`
+## 3. Recommended Repository Layout for HEMA (`tigerblood`)
 
 ```text
 tigerblood/

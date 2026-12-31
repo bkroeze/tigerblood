@@ -6,7 +6,7 @@ This reference maps TigerBeetle's original `TIGER_STYLE.md` (Zig) and its Go ada
 
 ## Side-by-Side Comparison
 
-| Dimension | Original TigerStyle (Zig) | Go TigerStyle (Predixus / Qompass) | Blood TigerStyle (`tigerblood`) |
+| Dimension | Original TigerStyle (Zig) | Go TigerStyle (Predixus / Qompass) | Blood TigerStyle (HEMA) |
 |---|---|---|---|
 | **Priority Order** | Safety > Performance > DX | Safety > Performance > DX | Safety > Performance > DX (matches Blood's `Correctness > Safety > Predictability > Performance > Ergonomics`) |
 | **Memory Model** | Manual; **all memory statically allocated at startup**, zero alloc/free after init | Tracing GC; pre-size `make([]T, 0, cap)` / `make(map, cap)`, fixed `sync.Pool`, watch subslice backing-array retention | No GC; **generational references + scoped `region {}`**. Pre-allocate fixed slabs/buffers at startup; use `region {}` only for deterministic phase-scoped scratch |

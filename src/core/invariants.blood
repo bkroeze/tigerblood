@@ -1,0 +1,81 @@
+// Deterministic core invariants and integer helpers for HEMA.
+//
+// Safety > Performance > Developer Experience. Assertions stay enabled in
+// production builds: a violated invariant is a programmer error and must trap
+// immediately rather than corrupt simulation state.
+namespace hema.core
+
+/// Simulated disk sector size in bytes.
+pub const SECTOR_BYTES: u32 = 4096
+pub const SECTOR_BYTES_LOG2: u32 = 12
+
+/// Maximum items accepted in one simulated batch.
+pub const BATCH_ITEMS_MAX: u32 = 1024
+
+/// Assert a programmer invariant. Traps on violation in every build mode.
+pub fn assert_true(cond: bool) {
+    assert cond
+}
+
+/// Divide `a` by `b`, asserting the division is exact.
+pub fn div_exact(a: u64, b: u64) -> u64 {
+    assert_true(b != 0)
+    assert_true(a % b == 0)
+    a / b
+}
+
+/// Unsigned ceiling division without `a + b - 1` overflow.
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    assert_true(b != 0)
+    let q = a / b
+    let r = a % b
+    if r == 0 {
+        q
+    } else {
+        q + 1
+    }
+}
+
+/// Signed floor division: rounds toward negative infinity.
+///
+/// Requires `b != 0`; `i64.MIN / -1` traps on overflow.
+pub fn div_floor(a: i64, b: i64) -> i64 {
+    assert_true(b != 0)
+    let q = a / b
+    let r = a % b
+    if r != 0 {
+        if (a < 0) != (b < 0) {
+            return q - 1
+        }
+    }
+    q
+}
+
+/// Signed ceiling division: rounds toward positive infinity.
+///
+/// Requires `b != 0`; `i64.MIN / -1` traps on overflow.
+pub fn div_ceil(a: i64, b: i64) -> i64 {
+    assert_true(b != 0)
+    let q = a / b
+    let r = a % b
+    if r != 0 {
+        if (a < 0) == (b < 0) {
+            return q + 1
+        }
+    }
+    q
+}
+
+/// Check static constant relationships at program/test/simulator startup.
+///
+/// Blood has no compile-time assertion yet, so every entry point calls this
+/// before running state machines or simulation ticks.
+pub fn verify_static_invariants() {
+    assert_true(SECTOR_BYTES > 0u32)
+    assert_true(SECTOR_BYTES == (1u32 << SECTOR_BYTES_LOG2))
+    assert_true(BATCH_ITEMS_MAX > 0u32)
+    assert_true(div_ceil_u64(u64.MAX, 1u64) == u64.MAX)
+    assert_true(div_ceil_u64(0u64, 1u64) == 0u64)
+    assert_true(div_floor(-1i64, 2i64) == -1i64)
+    assert_true(div_ceil(1i64, 2i64) == 1i64)
+}
