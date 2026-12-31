@@ -1,0 +1,122 @@
+// Deterministic fixed-capacity event queue for HEMA simulation.
+//
+// Binary min-heap ordered by (deliver_tick, seq_id). The monotonic seq_id gives
+// a total order so same-tick events always replay identically.
+namespace hema.sim
+
+pub const EVENT_QUEUE_MAX: u32 = 8192
+
+pub struct EventQueue {
+    items: Vec<hema.core.SimEvent>,
+    next_seq: u64,
+}
+
+pub fn EventQueue.new() -> EventQueue {
+    EventQueue {
+        items: Vec.with_capacity<hema.core.SimEvent>(EVENT_QUEUE_MAX.to_u64()),
+        next_seq: 0u64,
+    }
+}
+
+pub fn EventQueue.len(queue: EventQueue) -> u64 {
+    queue.items.len()
+}
+
+pub fn EventQueue.is_empty(queue: EventQueue) -> bool {
+    queue.items.is_empty()
+}
+
+fn event_less(a: hema.core.SimEvent, b: hema.core.SimEvent) -> bool {
+    if a.deliver_tick < b.deliver_tick {
+        return true
+    }
+    if a.deliver_tick > b.deliver_tick {
+        return false
+    }
+    a.seq_id < b.seq_id
+}
+
+/// Schedule an event at deliver_tick and return its assigned seq_id.
+pub fn EventQueue.schedule(
+    mut queue: EventQueue,
+    deliver_tick: u64,
+    kind: hema.core.EventKind,
+    node_id: u32,
+    from_node: u32,
+    to_node: u32,
+    payload_slot: u32,
+    arg: u64,
+) -> u64 {
+    assert queue.items.len() < EVENT_QUEUE_MAX.to_u64()
+    let seq = queue.next_seq
+    queue.next_seq = seq + 1u64
+    let event = hema.core.SimEvent {
+        deliver_tick: deliver_tick,
+        seq_id: seq,
+        kind: kind,
+        node_id: node_id,
+        from_node: from_node,
+        to_node: to_node,
+        payload_slot: payload_slot,
+        arg: arg,
+    }
+    queue.items.push(move event)
+    let child: u64 = queue.items.len() - 1u64
+    queue.sift_up(child)
+    seq
+}
+
+fn EventQueue.sift_up(mut queue: EventQueue, child_start: u64) {
+    let child: u64 = child_start
+    while child > 0u64 {
+        let parent = (child - 1u64) / 2u64
+        if !event_less(queue.items[child], queue.items[parent]) {
+            break
+        }
+        let tmp = queue.items[child]
+        queue.items[child] = queue.items[parent]
+        queue.items[parent] = tmp
+        child = parent
+    }
+}
+
+fn EventQueue.sift_down(mut queue: EventQueue, root_start: u64) {
+    let n = queue.items.len()
+    let root: u64 = root_start
+    while root < n {
+        let left = root * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let right = left + 1u64
+        let smallest = left
+        if right < n {
+            if event_less(queue.items[right], queue.items[left]) {
+                smallest = right
+            }
+        }
+        if !event_less(queue.items[smallest], queue.items[root]) {
+            break
+        }
+        let tmp = queue.items[root]
+        queue.items[root] = queue.items[smallest]
+        queue.items[smallest] = tmp
+        root = smallest
+    }
+}
+
+/// Pop the earliest (deliver_tick, seq_id) event, or None if empty.
+pub fn EventQueue.pop(mut queue: EventQueue) -> Option<hema.core.SimEvent> {
+    let n = queue.items.len()
+    if n == 0u64 {
+        return .None
+    }
+    let first = queue.items[0u64]
+    let last = queue.items[n - 1u64]
+    queue.items.truncate(n - 1u64)
+    if n > 1u64 {
+        queue.items[0u64] = last
+        queue.sift_down(0u64)
+    }
+    .Some(first)
+}

@@ -1,0 +1,33 @@
+namespace hema.core
+
+test "outbox bounds and clears" {
+    let out = Outbox.new()
+    assert out.is_empty()
+    let e = SimEvent {
+        deliver_tick: 3u64,
+        seq_id: 0u64,
+        kind: .ClientRequest,
+        node_id: 1u32,
+        from_node: 0u32,
+        to_node: 1u32,
+        payload_slot: 0u32,
+        arg: 9u64,
+    }
+    out.push(e)
+    assert !out.is_empty()
+    assert out.len() == 1u64
+    if out.get_view(0u64) is .Some(view) {
+        assert view.arg == 9u64
+    } else {
+        assert false
+    }
+    assert out.get_view(1u64) is .None
+    out.clear()
+    assert out.is_empty()
+}
+
+test "step context carries tick and node" {
+    let ctx = StepContext { now_ticks: 42u64, node_id: 3u32 }
+    assert ctx.now_ticks == 42u64
+    assert ctx.node_id == 3u32
+}

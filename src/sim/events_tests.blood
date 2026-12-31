@@ -1,0 +1,77 @@
+namespace hema.sim
+
+test "event queue pops by tick then seq" {
+    let q = EventQueue.new()
+    let s1 = q.schedule(20u64, hema.core.EventKind.PacketDeliver, 1u32, 0u32, 1u32, 0u32, 0u64)
+    let s2 = q.schedule(10u64, hema.core.EventKind.NodeCrash, 2u32, 0u32, 0u32, 0u32, 0u64)
+    let s3 = q.schedule(10u64, hema.core.EventKind.NodeRestart, 2u32, 0u32, 0u32, 0u32, 0u64)
+    let s4 = q.schedule(10u64, hema.core.EventKind.ClientRequest, 0u32, 0u32, 0u32, 0u32, 7u64)
+    assert s1 == 0u64
+    assert s2 == 1u64
+    assert s3 == 2u64
+    assert s4 == 3u64
+    assert q.len() == 4u64
+
+    let e1 = q.pop() ?? assert false
+    assert e1.kind == .NodeCrash
+    assert e1.seq_id == s2
+    let e2 = q.pop() ?? assert false
+    assert e2.kind == .NodeRestart
+    assert e2.seq_id == s3
+    let e3 = q.pop() ?? assert false
+    assert e3.kind == .ClientRequest
+    assert e3.arg == 7u64
+    assert e3.seq_id == s4
+    let e4 = q.pop() ?? assert false
+    assert e4.kind == .PacketDeliver
+    assert e4.seq_id == s1
+    assert q.pop() is .None
+}
+
+test "event queue random insertion order matches sorted key order" {
+    let p = Prng.new(123u64)
+    let q = EventQueue.new()
+    for i in 0..1000 {
+        let tick = p.range_u64(0u64, 50u64)
+        let _ = q.schedule(tick, hema.core.EventKind.ClientRequest, 0u32, 0u32, 0u32, 0u32, i)
+    }
+    assert q.len() == 1000u64
+    let prev_tick: u64 = 0u64
+    let prev_seq: u64 = 0u64
+    let have_prev: bool = false
+    while !q.is_empty() {
+        let e = q.pop() ?? assert false
+        if have_prev {
+            assert e.deliver_tick >= prev_tick
+            if e.deliver_tick == prev_tick {
+                assert e.seq_id > prev_seq
+            }
+        }
+        prev_tick = e.deliver_tick
+        prev_seq = e.seq_id
+        have_prev = true
+    }
+}
+
+test "event queue replay is identical for identical schedule" {
+    let a = EventQueue.new()
+    let b = EventQueue.new()
+    for i in 0..64 {
+        let tick = (i * 7u64) % 13u64
+        let _ = a.schedule(tick, hema.core.EventKind.PacketDeliver, 1u32, 0u32, 1u32, 0u32, i)
+        let _ = b.schedule(tick, hema.core.EventKind.PacketDeliver, 1u32, 0u32, 1u32, 0u32, i)
+    }
+    assert a.len() == 64u64
+    assert b.len() == 64u64
+    let seen: u32 = 0u32
+    while !a.is_empty() {
+        let ea = a.pop() ?? assert false
+        let eb = b.pop() ?? assert false
+        assert ea.deliver_tick == eb.deliver_tick
+        assert ea.seq_id == eb.seq_id
+        assert ea.arg == eb.arg
+        seen = seen + 1u32
+    }
+    assert seen == 64u32
+    assert b.is_empty()
+}
