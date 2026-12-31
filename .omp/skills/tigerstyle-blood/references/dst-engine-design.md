@@ -15,7 +15,7 @@ Run the **exact production state machine** inside a single-threaded, seed-driven
 
 Blood 0.0.28 has no effect handlers to thread; it uses ownership with explicit `mut`/`move` and optional host services (`needs { std.sys.* }` + `provide { ... }`). Default for core/simulator boundaries:
 - `StepContext`, `Outbox`, `EventQueue`, `PacketSimulator` are concrete structs passed explicitly (`&mut` via Blood's `mut` params). Cheap, direct, testable in unit tests.
-- Host capabilities (`std.sys.Fs`, `Clock`, `Random`, `Stdio`) appear only in `src/prod/` adapters or CLI entry points via `needs`/`provide`. Tests bind deterministic layers (`MemFs`, `Clock.Fixed`, `Random.Fixed`, `Stdio.Capture`).
+- Host capabilities (`std.sys.Fs`, `Clock`, `Net`, `Poll`, `Random`, `Stdio`) appear only in `src/prod/` adapters or CLI entry points via `needs`/`provide`. Tests bind deterministic layers (`MemFs`, `Clock.Test`, `Poll.Test`, `Random.Fixed`, `Stdio.Capture` — avoid `Clock.Fixed` in deadline loops since `now()` stays `0`).
 - `src/core/` stays host-free. `scripts/check_purity.sh` enforces zero references to `std.sys.*`, `std.os.*`, `std.Unsafe`, `@unsafe`, `LibcIO`, `pthread_*`.
 
 ### Relationship to Blood's Built-in Testing
