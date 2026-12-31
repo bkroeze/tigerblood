@@ -1,0 +1,961 @@
+// Deterministic in-memory byte-stream TCP simulator for HEMA.
+//
+// Fixed fd/connection/ring slabs only: every buffer is pre-allocated at init
+// and every loop is bounded by a named MAX. All randomness comes from the
+// seeded hema.sim.Prng, so the same seed and call sequence replay identically.
+namespace hema.sim
+
+pub const BYTE_STREAM_FDS_MAX: u32 = 32
+pub const BYTE_STREAM_CONNS_MAX: u32 = 16
+pub const BYTE_STREAM_LISTENERS_MAX: u32 = 8
+pub const BYTE_STREAM_RING_BYTES_MAX: u32 = 8192
+pub const BYTE_STREAM_PENDING_MAX: u32 = 8
+pub const BYTE_STREAM_FD_BASE: i32 = 1000
+pub const BYTE_STREAM_PORT_BASE: u16 = 40000
+
+@derive(Copy, Eq, Show)
+pub struct ByteStreamConfig {
+    pub ring_bytes_max: u32,
+    pub chunk_bytes_max: u32,
+    pub partial_num: u32,
+    pub partial_den: u32,
+    pub interrupt_num: u32,
+    pub interrupt_den: u32,
+    pub poll_interrupt_num: u32,
+    pub poll_interrupt_den: u32,
+    pub latency_ns_min: u64,
+    pub latency_ns_max: u64,
+}
+
+pub fn ByteStreamConfig.default() -> ByteStreamConfig {
+    ByteStreamConfig {
+        ring_bytes_max: BYTE_STREAM_RING_BYTES_MAX,
+        chunk_bytes_max: BYTE_STREAM_RING_BYTES_MAX,
+        partial_num: 0u32,
+        partial_den: 1u32,
+        interrupt_num: 0u32,
+        interrupt_den: 1u32,
+        poll_interrupt_num: 0u32,
+        poll_interrupt_den: 1u32,
+        latency_ns_min: 0u64,
+        latency_ns_max: 1u64,
+    }
+}
+
+pub fn ByteStreamConfig.validate(config: ByteStreamConfig) {
+    assert config.ring_bytes_max > 0u32
+    assert config.ring_bytes_max <= BYTE_STREAM_RING_BYTES_MAX
+    assert config.chunk_bytes_max > 0u32
+    assert config.chunk_bytes_max <= BYTE_STREAM_RING_BYTES_MAX
+    assert config.partial_den > 0u32
+    assert config.partial_num <= config.partial_den
+    assert config.interrupt_den > 0u32
+    assert config.interrupt_num <= config.interrupt_den
+    assert config.poll_interrupt_den > 0u32
+    assert config.poll_interrupt_num <= config.poll_interrupt_den
+    assert config.latency_ns_min < config.latency_ns_max
+}
+
+@derive(Copy, Eq, Show)
+pub enum ByteStreamError {
+    NoCapacity,
+    InvalidFd,
+    WouldBlock,
+    ConnectionReset,
+    BrokenPipe,
+    Interrupted,
+    ConnectionRefused,
+    NotConnected,
+    InvalidArgument,
+    NotSupported,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ByteStreamFdKind {
+    Free,
+    Socket,
+    Listener,
+    Connection,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteStreamReadiness {
+    pub readable: bool,
+    pub writable: bool,
+    pub hangup: bool,
+    pub failed: bool,
+}
+
+pub fn ByteStreamReadiness.none() -> ByteStreamReadiness {
+    ByteStreamReadiness {
+        readable: false,
+        writable: false,
+        hangup: false,
+        failed: false,
+    }
+}
+
+pub fn ByteStreamReadiness.failed() -> ByteStreamReadiness {
+    ByteStreamReadiness {
+        readable: false,
+        writable: false,
+        hangup: false,
+        failed: true,
+    }
+}
+
+pub struct ByteStreamSim {
+    prng: Prng,
+    config: ByteStreamConfig,
+    fd_kind: Vec<ByteStreamFdKind>,
+    fd_ref: Vec<u32>,
+    fd_side: Vec<u8>,
+    fd_nonblocking: Vec<u8>,
+    fd_read_stalled: Vec<u8>,
+    fd_write_stalled: Vec<u8>,
+    fd_port: Vec<u16>,
+    listener_active: Vec<u8>,
+    listener_port: Vec<u16>,
+    pending_conns: Vec<u32>,
+    pending_lens: Vec<u32>,
+    conn_active: Vec<u8>,
+    conn_fd_a: Vec<i32>,
+    conn_fd_b: Vec<i32>,
+    conn_a_open: Vec<u8>,
+    conn_b_open: Vec<u8>,
+    conn_b_pending: Vec<u8>,
+    conn_a_write_closed: Vec<u8>,
+    conn_b_write_closed: Vec<u8>,
+    conn_a_to_b_reset: Vec<u8>,
+    conn_b_to_a_reset: Vec<u8>,
+    conn_ready_a_to_b: Vec<u64>,
+    conn_ready_b_to_a: Vec<u64>,
+    ring_pool: Vec<u8>,
+    ring_heads: Vec<u64>,
+    ring_lens: Vec<u64>,
+    open_fds: u64,
+    next_port: u16,
+}
+
+pub fn ByteStreamSim.new(seed: u64, config: ByteStreamConfig) -> ByteStreamSim {
+    config.validate()
+    let ring_count = BYTE_STREAM_CONNS_MAX.to_u64() * 2u64
+    let ring_cells = ring_count * config.ring_bytes_max.to_u64()
+    ByteStreamSim {
+        prng: Prng.new(seed),
+        config: config,
+        fd_kind: Vec.filled<ByteStreamFdKind>(BYTE_STREAM_FDS_MAX.to_u64(), .Free),
+        fd_ref: Vec.filled<u32>(BYTE_STREAM_FDS_MAX.to_u64(), 0u32),
+        fd_side: Vec.filled<u8>(BYTE_STREAM_FDS_MAX.to_u64(), 0u8),
+        fd_nonblocking: Vec.filled<u8>(BYTE_STREAM_FDS_MAX.to_u64(), 0u8),
+        fd_read_stalled: Vec.filled<u8>(BYTE_STREAM_FDS_MAX.to_u64(), 0u8),
+        fd_write_stalled: Vec.filled<u8>(BYTE_STREAM_FDS_MAX.to_u64(), 0u8),
+        fd_port: Vec.filled<u16>(BYTE_STREAM_FDS_MAX.to_u64(), 0u16),
+        listener_active: Vec.filled<u8>(BYTE_STREAM_LISTENERS_MAX.to_u64(), 0u8),
+        listener_port: Vec.filled<u16>(BYTE_STREAM_LISTENERS_MAX.to_u64(), 0u16),
+        pending_conns: Vec.filled<u32>(
+            BYTE_STREAM_LISTENERS_MAX.to_u64() * BYTE_STREAM_PENDING_MAX.to_u64(),
+            0u32,
+        ),
+        pending_lens: Vec.filled<u32>(BYTE_STREAM_LISTENERS_MAX.to_u64(), 0u32),
+        conn_active: Vec.filled<u8>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u8),
+        conn_fd_a: Vec.filled<i32>(BYTE_STREAM_CONNS_MAX.to_u64(), -1i32),
+        conn_fd_b: Vec.filled<i32>(BYTE_STREAM_CONNS_MAX.to_u64(), -1i32),
+        conn_a_open: Vec.filled<u8>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u8),
+        conn_b_open: Vec.filled<u8>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u8),
+        conn_b_pending: Vec.filled<u8>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u8),
+        conn_a_write_closed: Vec.filled<u8>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u8),
+        conn_b_write_closed: Vec.filled<u8>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u8),
+        conn_a_to_b_reset: Vec.filled<u8>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u8),
+        conn_b_to_a_reset: Vec.filled<u8>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u8),
+        conn_ready_a_to_b: Vec.filled<u64>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u64),
+        conn_ready_b_to_a: Vec.filled<u64>(BYTE_STREAM_CONNS_MAX.to_u64(), 0u64),
+        ring_pool: Vec.zeroed_u8(ring_cells),
+        ring_heads: Vec.filled<u64>(ring_count, 0u64),
+        ring_lens: Vec.filled<u64>(ring_count, 0u64),
+        open_fds: 0u64,
+        next_port: BYTE_STREAM_PORT_BASE,
+    }
+}
+
+pub fn ByteStreamSim.open_fds(sim: ByteStreamSim) -> u64 {
+    sim.open_fds
+}
+
+pub fn ByteStreamSim.active_connections(sim: ByteStreamSim) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < BYTE_STREAM_CONNS_MAX.to_u64() {
+        if sim.conn_active[i] != 0u8 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+pub fn ByteStreamSim.buffered_bytes(sim: ByteStreamSim) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sim.ring_lens.len() {
+        total = total + sim.ring_lens[i]
+        i = i + 1u64
+    }
+    total
+}
+
+fn byte_stream_raw_fd(slot: u32) -> i32 {
+    BYTE_STREAM_FD_BASE + slot.to_i32()
+}
+
+fn fd_slot_of(sim: ByteStreamSim, raw: i32) -> Option<u32> {
+    let rel = raw - BYTE_STREAM_FD_BASE
+    if rel < 0i32 {
+        return .None
+    }
+    let slot = rel.to_u64()
+    if slot >= BYTE_STREAM_FDS_MAX.to_u64() {
+        return .None
+    }
+    if sim.fd_kind[slot] == .Free {
+        return .None
+    }
+    .Some(slot.to_u32())
+}
+
+fn ring_index(conn: u32, side: u8) -> u64 {
+    if side == 0u8 {
+        conn.to_u64() * 2u64
+    } else {
+        conn.to_u64() * 2u64 + 1u64
+    }
+}
+
+fn input_ring_index(conn: u32, side: u8) -> u64 {
+    if side == 0u8 {
+        conn.to_u64() * 2u64 + 1u64
+    } else {
+        conn.to_u64() * 2u64
+    }
+}
+
+fn ring_push(mut sim: ByteStreamSim, ring_idx: u64, byte: u8) -> bool {
+    let cap = sim.config.ring_bytes_max.to_u64()
+    let len = sim.ring_lens[ring_idx]
+    if len >= cap {
+        return false
+    }
+    let head = sim.ring_heads[ring_idx]
+    let pos = (head + len) % cap
+    let off = ring_idx * cap + pos
+    sim.ring_pool[off] = byte
+    sim.ring_lens[ring_idx] = len + 1u64
+    true
+}
+
+fn ring_pop(mut sim: ByteStreamSim, ring_idx: u64) -> Option<u8> {
+    let len = sim.ring_lens[ring_idx]
+    if len == 0u64 {
+        return .None
+    }
+    let cap = sim.config.ring_bytes_max.to_u64()
+    let head = sim.ring_heads[ring_idx]
+    let off = ring_idx * cap + head
+    let byte = sim.ring_pool[off]
+    sim.ring_heads[ring_idx] = (head + 1u64) % cap
+    sim.ring_lens[ring_idx] = len - 1u64
+    .Some(byte)
+}
+
+fn ring_reset(mut sim: ByteStreamSim, ring_idx: u64) {
+    sim.ring_heads[ring_idx] = 0u64
+    sim.ring_lens[ring_idx] = 0u64
+}
+
+fn alloc_fd(
+    mut sim: ByteStreamSim,
+    kind: ByteStreamFdKind,
+    ref_index: u32,
+    side: u8,
+    port: u16,
+) -> Result<i32, ByteStreamError> {
+    let i: u32 = 0u32
+    while i < BYTE_STREAM_FDS_MAX {
+        let idx = i.to_u64()
+        if sim.fd_kind[idx] == .Free {
+            sim.fd_kind[idx] = kind
+            sim.fd_ref[idx] = ref_index
+            sim.fd_side[idx] = side
+            sim.fd_nonblocking[idx] = 0u8
+            sim.fd_read_stalled[idx] = 0u8
+            sim.fd_write_stalled[idx] = 0u8
+            sim.fd_port[idx] = port
+            sim.open_fds = sim.open_fds + 1u64
+            return .Ok(byte_stream_raw_fd(i))
+        }
+        i = i + 1u32
+    }
+    .Err(.NoCapacity)
+}
+
+fn find_listener(sim: ByteStreamSim, port: u16) -> Option<u32> {
+    let i: u32 = 0u32
+    while i < BYTE_STREAM_LISTENERS_MAX {
+        let idx = i.to_u64()
+        if sim.listener_active[idx] != 0u8 && sim.listener_port[idx] == port {
+            return .Some(i)
+        }
+        i = i + 1u32
+    }
+    .None
+}
+
+fn maybe_release_conn(mut sim: ByteStreamSim, conn: u32) {
+    let ci = conn.to_u64()
+    if sim.conn_active[ci] == 0u8 {
+        return
+    }
+    if sim.conn_a_open[ci] != 0u8 {
+        return
+    }
+    if sim.conn_b_open[ci] != 0u8 {
+        return
+    }
+    if sim.conn_b_pending[ci] != 0u8 {
+        return
+    }
+    sim.conn_active[ci] = 0u8
+    sim.conn_fd_a[ci] = -1i32
+    sim.conn_fd_b[ci] = -1i32
+    sim.conn_a_write_closed[ci] = 0u8
+    sim.conn_b_write_closed[ci] = 0u8
+    sim.conn_a_to_b_reset[ci] = 0u8
+    sim.conn_b_to_a_reset[ci] = 0u8
+    sim.conn_ready_a_to_b[ci] = 0u64
+    sim.conn_ready_b_to_a[ci] = 0u64
+    ring_reset(mut sim, ci * 2u64)
+    ring_reset(mut sim, ci * 2u64 + 1u64)
+}
+
+fn maybe_interrupt(mut sim: ByteStreamSim) -> bool {
+    if sim.config.interrupt_num == 0u32 {
+        return false
+    }
+    sim.prng.chance(sim.config.interrupt_num, sim.config.interrupt_den)
+}
+
+fn sample_latency(mut sim: ByteStreamSim) -> u64 {
+    sim.prng.range_u64(
+        sim.config.latency_ns_min,
+        sim.config.latency_ns_max,
+    )
+}
+
+pub fn ByteStreamSim.poll_interrupted(mut sim: ByteStreamSim) -> bool {
+    if sim.config.poll_interrupt_num == 0u32 {
+        return false
+    }
+    sim.prng.chance(sim.config.poll_interrupt_num, sim.config.poll_interrupt_den)
+}
+
+pub fn ByteStreamSim.open_socket(mut sim: ByteStreamSim) -> Result<i32, ByteStreamError> {
+    alloc_fd(mut sim, .Socket, 0u32, 0u8, 0u16)
+}
+
+pub fn ByteStreamSim.listen(mut sim: ByteStreamSim, port: u16) -> Result<i32, ByteStreamError> {
+    let chosen = if port == 0u16 {
+        let p = sim.next_port
+        assert p != u16.MAX
+        sim.next_port = p + 1u16
+        p
+    } else {
+        port
+    }
+    let li: u32 = 0u32
+    let listener_slot = loop {
+        if li >= BYTE_STREAM_LISTENERS_MAX {
+            return .Err(.NoCapacity)
+        }
+        let idx = li.to_u64()
+        if sim.listener_active[idx] == 0u8 {
+            break li
+        }
+        li = li + 1u32
+    }
+    let lidx = listener_slot.to_u64()
+    sim.listener_active[lidx] = 1u8
+    sim.listener_port[lidx] = chosen
+    sim.pending_lens[lidx] = 0u32
+    let fd = alloc_fd(mut sim, .Listener, listener_slot, 0u8, chosen)?
+    .Ok(fd)
+}
+
+pub fn ByteStreamSim.connect(
+    mut sim: ByteStreamSim,
+    port: u16,
+    now_ns: u64,
+) -> Result<i32, ByteStreamError> {
+    if maybe_interrupt(mut sim) {
+        return .Err(.Interrupted)
+    }
+    let listener = match find_listener(sim, port) {
+        .Some(v) => v,
+        .None => return .Err(.ConnectionRefused),
+    }
+    let lidx = listener.to_u64()
+    if sim.pending_lens[lidx] >= BYTE_STREAM_PENDING_MAX {
+        return .Err(.WouldBlock)
+    }
+    let ci: u32 = 0u32
+    let conn = loop {
+        if ci >= BYTE_STREAM_CONNS_MAX {
+            return .Err(.NoCapacity)
+        }
+        let idx = ci.to_u64()
+        if sim.conn_active[idx] == 0u8 {
+            break ci
+        }
+        ci = ci + 1u32
+    }
+    let cidx = conn.to_u64()
+    sim.conn_active[cidx] = 1u8
+    sim.conn_fd_a[cidx] = -1i32
+    sim.conn_fd_b[cidx] = -1i32
+    sim.conn_a_open[cidx] = 1u8
+    sim.conn_b_open[cidx] = 0u8
+    sim.conn_b_pending[cidx] = 1u8
+    sim.conn_a_write_closed[cidx] = 0u8
+    sim.conn_b_write_closed[cidx] = 0u8
+    sim.conn_a_to_b_reset[cidx] = 0u8
+    sim.conn_b_to_a_reset[cidx] = 0u8
+    sim.conn_ready_a_to_b[cidx] = now_ns
+    sim.conn_ready_b_to_a[cidx] = now_ns
+    ring_reset(mut sim, cidx * 2u64)
+    ring_reset(mut sim, cidx * 2u64 + 1u64)
+    let fd = match alloc_fd(mut sim, .Connection, conn, 0u8, 0u16) {
+        .Ok(v) => v,
+        .Err(e) => {
+            sim.conn_active[cidx] = 0u8
+            return .Err(e)
+        },
+    }
+    sim.conn_fd_a[cidx] = fd
+    let slot_base = lidx * BYTE_STREAM_PENDING_MAX.to_u64()
+    let pending_len = sim.pending_lens[lidx].to_u64()
+    sim.pending_conns[slot_base + pending_len] = conn
+    sim.pending_lens[lidx] = pending_len.to_u32() + 1u32
+    .Ok(fd)
+}
+
+pub fn ByteStreamSim.accept(
+    mut sim: ByteStreamSim,
+    listener_raw: i32,
+) -> Result<i32, ByteStreamError> {
+    if maybe_interrupt(mut sim) {
+        return .Err(.Interrupted)
+    }
+    let slot = match fd_slot_of(sim, listener_raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    let sidx = slot.to_u64()
+    if sim.fd_kind[sidx] != .Listener {
+        return .Err(.InvalidArgument)
+    }
+    let listener = sim.fd_ref[sidx]
+    let lidx = listener.to_u64()
+    let pending_len = sim.pending_lens[lidx]
+    if pending_len == 0u32 {
+        return .Err(.WouldBlock)
+    }
+    let slot_base = lidx * BYTE_STREAM_PENDING_MAX.to_u64()
+    let conn = sim.pending_conns[slot_base]
+    let n: u64 = 1u64
+    while n < pending_len.to_u64() {
+        sim.pending_conns[slot_base + n - 1u64] = sim.pending_conns[slot_base + n]
+        n = n + 1u64
+    }
+    sim.pending_lens[lidx] = pending_len - 1u32
+    let cidx = conn.to_u64()
+    if sim.conn_active[cidx] == 0u8 {
+        return .Err(.InvalidFd)
+    }
+    let fd = alloc_fd(mut sim, .Connection, conn, 1u8, 0u16)?
+    sim.conn_fd_b[cidx] = fd
+    sim.conn_b_open[cidx] = 1u8
+    sim.conn_b_pending[cidx] = 0u8
+    .Ok(fd)
+}
+
+pub fn ByteStreamSim.set_nonblocking(
+    mut sim: ByteStreamSim,
+    raw: i32,
+    on: bool,
+) -> Result<(), ByteStreamError> {
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    sim.fd_nonblocking[slot.to_u64()] = if on { 1u8 } else { 0u8 }
+    .Ok(())
+}
+
+pub fn ByteStreamSim.local_port(sim: ByteStreamSim, raw: i32) -> Result<u16, ByteStreamError> {
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    .Ok(sim.fd_port[slot.to_u64()])
+}
+
+pub fn ByteStreamSim.set_read_stall(
+    mut sim: ByteStreamSim,
+    raw: i32,
+    on: bool,
+) -> Result<(), ByteStreamError> {
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    sim.fd_read_stalled[slot.to_u64()] = if on { 1u8 } else { 0u8 }
+    .Ok(())
+}
+
+pub fn ByteStreamSim.set_write_stall(
+    mut sim: ByteStreamSim,
+    raw: i32,
+    on: bool,
+) -> Result<(), ByteStreamError> {
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    sim.fd_write_stalled[slot.to_u64()] = if on { 1u8 } else { 0u8 }
+    .Ok(())
+}
+
+pub fn ByteStreamSim.reset_fd(mut sim: ByteStreamSim, raw: i32) -> Result<(), ByteStreamError> {
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    let sidx = slot.to_u64()
+    if sim.fd_kind[sidx] != .Connection {
+        return .Err(.InvalidArgument)
+    }
+    let conn = sim.fd_ref[sidx]
+    let cidx = conn.to_u64()
+    let side = sim.fd_side[sidx]
+    let ring_idx = ring_index(conn, side)
+    ring_reset(mut sim, ring_idx)
+    if side == 0u8 {
+        sim.conn_a_to_b_reset[cidx] = 1u8
+    } else {
+        sim.conn_b_to_a_reset[cidx] = 1u8
+    }
+    .Ok(())
+}
+
+pub fn ByteStreamSim.send_from(
+    mut sim: ByteStreamSim,
+    raw: i32,
+    bytes: [u8],
+    now_ns: u64,
+) -> Result<u64, ByteStreamError> {
+    if bytes.len() == 0u64 {
+        return .Ok(0u64)
+    }
+    if maybe_interrupt(mut sim) {
+        return .Err(.Interrupted)
+    }
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    let sidx = slot.to_u64()
+    if sim.fd_kind[sidx] != .Connection {
+        return .Err(.NotConnected)
+    }
+    if sim.fd_write_stalled[sidx] != 0u8 {
+        return .Err(.WouldBlock)
+    }
+    let conn = sim.fd_ref[sidx]
+    let cidx = conn.to_u64()
+    let side = sim.fd_side[sidx]
+    let own_closed = if side == 0u8 {
+        sim.conn_a_write_closed[cidx] != 0u8 || sim.conn_a_open[cidx] == 0u8
+    } else {
+        sim.conn_b_write_closed[cidx] != 0u8 || sim.conn_b_open[cidx] == 0u8
+    }
+    if own_closed {
+        return .Err(.BrokenPipe)
+    }
+    let peer_alive = if side == 0u8 {
+        sim.conn_b_open[cidx] != 0u8 || sim.conn_b_pending[cidx] != 0u8
+    } else {
+        sim.conn_a_open[cidx] != 0u8
+    }
+    if !peer_alive {
+        return .Err(.BrokenPipe)
+    }
+    let reset = if side == 0u8 {
+        sim.conn_a_to_b_reset[cidx] != 0u8
+    } else {
+        sim.conn_b_to_a_reset[cidx] != 0u8
+    }
+    if reset {
+        return .Err(.ConnectionReset)
+    }
+    if sim.config.partial_num > 0u32 {
+        if sim.prng.chance(sim.config.partial_num, sim.config.partial_den) {
+            return .Err(.WouldBlock)
+        }
+    }
+    let ring_idx = ring_index(conn, side)
+    let cap = sim.config.ring_bytes_max.to_u64()
+    let used = sim.ring_lens[ring_idx]
+    if used >= cap {
+        return .Err(.WouldBlock)
+    }
+    let free = cap - used
+    let upper = bytes.len()
+    if free < upper {
+        upper = free
+    }
+    let chunk_max = sim.config.chunk_bytes_max.to_u64()
+    if chunk_max < upper {
+        upper = chunk_max
+    }
+    if upper == 0u64 {
+        return .Err(.WouldBlock)
+    }
+    let take = if upper == 1u64 {
+        1u64
+    } else {
+        sim.prng.range_u64(1u64, upper + 1u64)
+    }
+    let i: u64 = 0u64
+    while i < take {
+        assert ring_push(mut sim, ring_idx, bytes[i])
+        i = i + 1u64
+    }
+    let arrival = now_ns + sample_latency(mut sim)
+    if side == 0u8 {
+        if sim.conn_ready_a_to_b[cidx] < arrival {
+            sim.conn_ready_a_to_b[cidx] = arrival
+        }
+    } else {
+        if sim.conn_ready_b_to_a[cidx] < arrival {
+            sim.conn_ready_b_to_a[cidx] = arrival
+        }
+    }
+    .Ok(take)
+}
+
+pub fn ByteStreamSim.send_all(
+    mut sim: ByteStreamSim,
+    raw: i32,
+    bytes: [u8],
+    now_ns: u64,
+) -> Result<(), ByteStreamError> {
+    let total = bytes.len()
+    let written: u64 = 0u64
+    while written < total {
+        let rem = bytes[written..total]
+        let n = sim.send_from(raw, rem, now_ns)?
+        written = written + n
+    }
+    .Ok(())
+}
+
+pub fn ByteStreamSim.send_vec2(
+    mut sim: ByteStreamSim,
+    raw: i32,
+    a: [u8],
+    b: [u8],
+    now_ns: u64,
+) -> Result<u64, ByteStreamError> {
+    if a.len() == 0u64 && b.len() == 0u64 {
+        return .Ok(0u64)
+    }
+    let first = if a.len() > 0u64 {
+        sim.send_from(raw, a, now_ns)?
+    } else {
+        0u64
+    }
+    if first < a.len() {
+        return .Ok(first)
+    }
+    if b.len() == 0u64 {
+        return .Ok(first)
+    }
+    let second = sim.send_from(raw, b, now_ns)?
+    .Ok(first + second)
+}
+
+pub fn ByteStreamSim.recv_upto(
+    mut sim: ByteStreamSim,
+    raw: i32,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+    now_ns: u64,
+) -> Result<u64, ByteStreamError> {
+    if max_bytes == 0u64 {
+        return .Ok(0u64)
+    }
+    if maybe_interrupt(mut sim) {
+        return .Err(.Interrupted)
+    }
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    let sidx = slot.to_u64()
+    if sim.fd_kind[sidx] != .Connection {
+        return .Err(.NotConnected)
+    }
+    if sim.fd_read_stalled[sidx] != 0u8 {
+        return .Err(.WouldBlock)
+    }
+    let conn = sim.fd_ref[sidx]
+    let cidx = conn.to_u64()
+    let side = sim.fd_side[sidx]
+    let in_idx = input_ring_index(conn, side)
+    let incoming_reset = if side == 0u8 {
+        sim.conn_b_to_a_reset[cidx] != 0u8
+    } else {
+        sim.conn_a_to_b_reset[cidx] != 0u8
+    }
+    if incoming_reset {
+        return .Err(.ConnectionReset)
+    }
+    let peer_write_closed = if side == 0u8 {
+        sim.conn_b_write_closed[cidx] != 0u8
+    } else {
+        sim.conn_a_write_closed[cidx] != 0u8
+    }
+    let ready_ns = if side == 0u8 {
+        sim.conn_ready_b_to_a[cidx]
+    } else {
+        sim.conn_ready_a_to_b[cidx]
+    }
+    if now_ns < ready_ns {
+        return .Err(.WouldBlock)
+    }
+    let available = sim.ring_lens[in_idx]
+    if available == 0u64 {
+        if peer_write_closed {
+            return .Ok(0u64)
+        }
+        return .Err(.WouldBlock)
+    }
+    let upper = available
+    if max_bytes < upper {
+        upper = max_bytes
+    }
+    let chunk_max = sim.config.chunk_bytes_max.to_u64()
+    if chunk_max < upper {
+        upper = chunk_max
+    }
+    let take = if upper == 1u64 {
+        1u64
+    } else {
+        sim.prng.range_u64(1u64, upper + 1u64)
+    }
+    let i: u64 = 0u64
+    while i < take {
+        let byte = ring_pop(mut sim, in_idx) ?? assert false
+        into.push_byte(byte)
+        i = i + 1u64
+    }
+    .Ok(take)
+}
+
+pub fn ByteStreamSim.readable_bytes(
+    sim: ByteStreamSim,
+    raw: i32,
+    now_ns: u64,
+) -> Result<u64, ByteStreamError> {
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    let sidx = slot.to_u64()
+    if sim.fd_kind[sidx] != .Connection {
+        return .Ok(0u64)
+    }
+    if sim.fd_read_stalled[sidx] != 0u8 {
+        return .Ok(0u64)
+    }
+    let conn = sim.fd_ref[sidx]
+    let cidx = conn.to_u64()
+    let side = sim.fd_side[sidx]
+    let in_idx = input_ring_index(conn, side)
+    let ready_ns = if side == 0u8 {
+        sim.conn_ready_b_to_a[cidx]
+    } else {
+        sim.conn_ready_a_to_b[cidx]
+    }
+    if now_ns < ready_ns {
+        return .Ok(0u64)
+    }
+    .Ok(sim.ring_lens[in_idx])
+}
+
+pub fn ByteStreamSim.shutdown_write(
+    mut sim: ByteStreamSim,
+    raw: i32,
+) -> Result<(), ByteStreamError> {
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    let sidx = slot.to_u64()
+    if sim.fd_kind[sidx] != .Connection {
+        return .Err(.NotConnected)
+    }
+    let conn = sim.fd_ref[sidx]
+    let cidx = conn.to_u64()
+    let side = sim.fd_side[sidx]
+    if side == 0u8 {
+        sim.conn_a_write_closed[cidx] = 1u8
+    } else {
+        sim.conn_b_write_closed[cidx] = 1u8
+    }
+    .Ok(())
+}
+
+pub fn ByteStreamSim.readiness(
+    sim: ByteStreamSim,
+    raw: i32,
+    now_ns: u64,
+) -> ByteStreamReadiness {
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return ByteStreamReadiness.failed(),
+    }
+    let sidx = slot.to_u64()
+    let kind = sim.fd_kind[sidx]
+    if kind == .Listener {
+        let listener = sim.fd_ref[sidx].to_u64()
+        let readable = sim.pending_lens[listener] > 0u32
+        return ByteStreamReadiness {
+            readable: readable,
+            writable: false,
+            hangup: false,
+            failed: false,
+        }
+    }
+    if kind != .Connection {
+        return ByteStreamReadiness.none()
+    }
+    let conn = sim.fd_ref[sidx]
+    let cidx = conn.to_u64()
+    let side = sim.fd_side[sidx]
+    let in_idx = input_ring_index(conn, side)
+    let out_idx = ring_index(conn, side)
+    let incoming_reset = if side == 0u8 {
+        sim.conn_b_to_a_reset[cidx] != 0u8
+    } else {
+        sim.conn_a_to_b_reset[cidx] != 0u8
+    }
+    let outgoing_reset = if side == 0u8 {
+        sim.conn_a_to_b_reset[cidx] != 0u8
+    } else {
+        sim.conn_b_to_a_reset[cidx] != 0u8
+    }
+    let peer_write_closed = if side == 0u8 {
+        sim.conn_b_write_closed[cidx] != 0u8
+    } else {
+        sim.conn_a_write_closed[cidx] != 0u8
+    }
+    let own_write_closed = if side == 0u8 {
+        sim.conn_a_write_closed[cidx] != 0u8
+    } else {
+        sim.conn_b_write_closed[cidx] != 0u8
+    }
+    let peer_alive = if side == 0u8 {
+        sim.conn_b_open[cidx] != 0u8 || sim.conn_b_pending[cidx] != 0u8
+    } else {
+        sim.conn_a_open[cidx] != 0u8
+    }
+    let read_stalled = sim.fd_read_stalled[sidx] != 0u8
+    let write_stalled = sim.fd_write_stalled[sidx] != 0u8
+    let ready_ns = if side == 0u8 {
+        sim.conn_ready_b_to_a[cidx]
+    } else {
+        sim.conn_ready_a_to_b[cidx]
+    }
+    let data_ready = sim.ring_lens[in_idx] > 0u64 && now_ns >= ready_ns
+    let readable = !read_stalled && (data_ready || incoming_reset || peer_write_closed)
+    let hangup = !read_stalled && (incoming_reset || peer_write_closed)
+    let cap = sim.config.ring_bytes_max.to_u64()
+    let writable = !write_stalled
+        && !own_write_closed
+        && !outgoing_reset
+        && peer_alive
+        && sim.ring_lens[out_idx] < cap
+    ByteStreamReadiness {
+        readable: readable,
+        writable: writable,
+        hangup: hangup,
+        failed: incoming_reset || outgoing_reset,
+    }
+}
+
+pub fn ByteStreamSim.close_fd(mut sim: ByteStreamSim, raw: i32) -> Result<(), ByteStreamError> {
+    let slot = match fd_slot_of(sim, raw) {
+        .Some(v) => v,
+        .None => return .Err(.InvalidFd),
+    }
+    let sidx = slot.to_u64()
+    let kind = sim.fd_kind[sidx]
+    let ref_index = sim.fd_ref[sidx]
+    let side = sim.fd_side[sidx]
+    sim.fd_kind[sidx] = .Free
+    sim.fd_ref[sidx] = 0u32
+    sim.fd_side[sidx] = 0u8
+    sim.fd_nonblocking[sidx] = 0u8
+    sim.fd_read_stalled[sidx] = 0u8
+    sim.fd_write_stalled[sidx] = 0u8
+    sim.fd_port[sidx] = 0u16
+    if sim.open_fds > 0u64 {
+        sim.open_fds = sim.open_fds - 1u64
+    }
+    if kind == .Listener {
+        let listener = ref_index
+        let lidx = listener.to_u64()
+        sim.listener_active[lidx] = 0u8
+        sim.listener_port[lidx] = 0u16
+        let pending_len = sim.pending_lens[lidx]
+        let slot_base = lidx * BYTE_STREAM_PENDING_MAX.to_u64()
+        let i: u64 = 0u64
+        while i < pending_len.to_u64() {
+            let conn = sim.pending_conns[slot_base + i]
+            let cidx = conn.to_u64()
+            if sim.conn_active[cidx] != 0u8 && sim.conn_b_pending[cidx] != 0u8 {
+                sim.conn_b_pending[cidx] = 0u8
+                sim.conn_b_write_closed[cidx] = 1u8
+                maybe_release_conn(mut sim, conn)
+            }
+            i = i + 1u64
+        }
+        sim.pending_lens[lidx] = 0u32
+        return .Ok(())
+    }
+    if kind == .Connection {
+        let conn = ref_index
+        let cidx = conn.to_u64()
+        if side == 0u8 {
+            sim.conn_fd_a[cidx] = -1i32
+            sim.conn_a_open[cidx] = 0u8
+            sim.conn_a_write_closed[cidx] = 1u8
+        } else {
+            sim.conn_fd_b[cidx] = -1i32
+            sim.conn_b_open[cidx] = 0u8
+            sim.conn_b_write_closed[cidx] = 1u8
+        }
+        maybe_release_conn(mut sim, conn)
+    }
+    .Ok(())
+}

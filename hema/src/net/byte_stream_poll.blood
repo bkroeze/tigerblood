@@ -1,0 +1,88 @@
+// std.sys.Poll test layer that drives std.sys.Poll.Test from ByteStreamSim state.
+//
+// Re-asserting readiness before every wait preserves level-triggered semantics:
+// an idle writable connection stays writable each wait (so a mis-armed Writable
+// busy-spins and is caught by bounded test loops), and queued reads stay
+// readable until drained. Poll interruption sets was_interrupted after the
+// inner wait clears it, matching the EINTR -> 0 contract.
+namespace hema.net
+
+pub layer ByteStreamPoll(
+    state: std.sync.Shared<std.sync.Mutex<hema.sim.ByteStreamSim>>,
+): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sys.Poll.open()?
+    }
+
+    fn register(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+
+    fn modify(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+
+    fn wait(
+        mut p: std.sys.Poller,
+        mut out: Vec<std.sys.PollEvent>,
+        timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let interrupt = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, bool>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.poll_interrupted(),
+        )
+        if interrupt {
+            let _ = std.sys.Poll.wait(mut p, mut out, .Some(0u64))?
+            out.clear()
+            std.sys.test_poll_set_interrupted(mut p, true)?
+            return 0u64
+        }
+        let now = std.sys.Clock.now()
+        let raw = hema.sim.BYTE_STREAM_FD_BASE
+        let end_raw = hema.sim.BYTE_STREAM_FD_BASE + hema.sim.BYTE_STREAM_FDS_MAX.to_i32()
+        while raw < end_raw {
+            if std.sys.test_poll_registered(p, raw) {
+                if std.sys.test_poll_interest(p, raw) is .Some(interest) {
+                    let ready = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, hema.sim.ByteStreamReadiness>(
+                        state,
+                        |mut sim: hema.sim.ByteStreamSim| sim.readiness(raw, now),
+                    )
+                    let set = std.sys.ReadySet.empty()
+                    if interest.contains(.Readable) && ready.readable {
+                        set = set.with(.Readable)
+                    }
+                    if interest.contains(.Writable) && ready.writable {
+                        set = set.with(.Writable)
+                    }
+                    if ready.hangup {
+                        set = set.with(.Hangup)
+                    }
+                    if ready.failed {
+                        set = set.with(.Failed)
+                    }
+                    std.sys.test_poll_ready(mut p, raw, set)?
+                }
+            }
+            raw = raw + 1i32
+        }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sys.Poll.close(mut p)?
+    }
+}

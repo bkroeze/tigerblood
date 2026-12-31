@@ -1,0 +1,605 @@
+namespace hema.net
+
+@overflow(wrap)
+fn proto_mix(h: u64, b: u64) -> u64 {
+    h * 131u64 + b
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtoOutcome {
+    pub hash: u64,
+    pub waits: u64,
+    pub interrupts: u64,
+    pub would_blocks: u64,
+    pub frames: u64,
+}
+
+fn proto_is_would_block(e: std.sys.IoError) -> bool {
+    e.kind == std.sys.IoKind.WouldBlock
+}
+
+fn proto_stall_read(
+    state: std.sync.Shared<std.sync.Mutex<hema.sim.ByteStreamSim>>,
+    raw: i32,
+    on: bool,
+) fails { std.sys.IoError } {
+    let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<(), hema.sim.ByteStreamError>>(
+        state,
+        |mut sim: hema.sim.ByteStreamSim| sim.set_read_stall(raw, on),
+    )
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_stream_error(e),
+    }
+}
+
+fn proto_stall_write(
+    state: std.sync.Shared<std.sync.Mutex<hema.sim.ByteStreamSim>>,
+    raw: i32,
+    on: bool,
+) fails { std.sys.IoError } {
+    let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<(), hema.sim.ByteStreamError>>(
+        state,
+        |mut sim: hema.sim.ByteStreamSim| sim.set_write_stall(raw, on),
+    )
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail map_stream_error(e),
+    }
+}
+
+fn proto_parse_frames(
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+) -> u64 {
+    let frames: u64 = 0u64
+    loop {
+        let view = rx.view_of()
+        if view.len() < 4u64 {
+            break
+        }
+        let payload_len = (view[0u64].to_u64() << 24u64)
+            | (view[1u64].to_u64() << 16u64)
+            | (view[2u64].to_u64() << 8u64)
+            | view[3u64].to_u64()
+        let total = 4u64 + payload_len
+        if view.len() < total {
+            break
+        }
+        tx.push_bytes(view[0u64..total])
+        rx.consume(total)
+        frames = frames + 1u64
+    }
+    frames
+}
+
+fn proto_requests() -> std.bytes.Bytes {
+    let tx = std.bytes.Bytes.new()
+    tx.push_u32_be(4u32)
+    tx.push_str("ping")
+    tx.push_u32_be(4u32)
+    tx.push_str("pong")
+    tx
+}
+
+fn proto_run(
+    state: std.sync.Shared<std.sync.Mutex<hema.sim.ByteStreamSim>>,
+    stall: bool,
+) -> ProtoOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    let lraw = raw_of(listener)
+    let craw = raw_of(client)
+    let t_listen = std.sys.Token { raw: 1u64 }
+    let t_client = std.sys.Token { raw: 2u64 }
+    let t_server = std.sys.Token { raw: 3u64 }
+    std.sys.Poll.register(mut poll, lraw, t_listen, std.sys.Interest.of(.Readable))?
+    let out = Vec.with_capacity<std.sys.PollEvent>(8u64)
+
+    let accept_tries: u32 = 0u32
+    let listener_ready: bool = false
+    while !listener_ready && accept_tries < 256u32 {
+        accept_tries = accept_tries + 1u32
+        let n = std.sys.Poll.wait(mut poll, mut out, .Some(0u64))?
+        if n > 0u64 {
+            listener_ready = true
+        }
+    }
+    assert listener_ready
+    let server = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    std.sys.Net.set_nonblocking(server, true)?
+    let sraw = raw_of(server)
+    std.sys.Poll.deregister(mut poll, lraw)?
+    std.sys.Poll.register(mut poll, craw, t_client, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poll, sraw, t_server, std.sys.Interest.of(.Readable))?
+
+    let client_tx = proto_requests()
+    let client_rx = std.bytes.Bytes.new()
+    let server_rx = std.bytes.Bytes.new()
+    let server_tx = std.bytes.Bytes.new()
+    let client_from: u64 = 0u64
+    let server_from: u64 = 0u64
+    let server_frames: u64 = 0u64
+    let waits: u64 = 0u64
+    let interrupts: u64 = 0u64
+    let would_blocks: u64 = 0u64
+    let iterations: u32 = 0u32
+    let stall_active: bool = false
+
+    while client_rx.len() < client_tx.len() && iterations < 4096u32 {
+        iterations = iterations + 1u32
+        if stall {
+            if iterations == 2u32 {
+                proto_stall_read(state, sraw, true)?
+                stall_active = true
+            }
+            if iterations == 6u32 {
+                proto_stall_read(state, sraw, false)?
+                stall_active = false
+            }
+            if iterations == 9u32 {
+                proto_stall_write(state, sraw, true)?
+            }
+            if iterations == 13u32 {
+                proto_stall_write(state, sraw, false)?
+            }
+        }
+        let client_interest = if client_from < client_tx.len() {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let server_interest = if server_from < server_tx.len() {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        std.sys.Poll.modify(mut poll, craw, t_client, client_interest)?
+        std.sys.Poll.modify(mut poll, sraw, t_server, server_interest)?
+        let n = std.sys.Poll.wait(mut poll, mut out, .Some(0u64))?
+        waits = waits + 1u64
+        if n == 0u64 {
+            if poll.was_interrupted() {
+                interrupts = interrupts + 1u64
+            } else {
+                std.sys.Clock.Test.advance(std.time.nanos(1u64))
+            }
+            continue
+        }
+        let ei: u64 = 0u64
+        while ei < out.len() {
+            let ev = out[ei]
+            if ev.token == t_client {
+                if ev.writable && client_from < client_tx.len() {
+                    let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(client, client_tx, client_from)?) } catch { e => .Err(e) }
+                    match res {
+                        .Ok(n) => client_from = client_from + n,
+                        .Err(e) => {
+                            if proto_is_would_block(e) {
+                                would_blocks = would_blocks + 1u64
+                            } else if std.sys.IoError.is_interrupted(e) {
+                                interrupts = interrupts + 1u64
+                            } else {
+                                fail e
+                            }
+                        },
+                    }
+                }
+                if ev.readable {
+                    let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(client, mut client_rx, 64u64)?) } catch { e => .Err(e) }
+                    match res {
+                        .Ok(n) => {
+                            if n == 0u64 {
+                                fail std.sys.io(std.sys.IoKind.UnexpectedEof, "client eof")
+                            }
+                        },
+                        .Err(e) => {
+                            if proto_is_would_block(e) {
+                                would_blocks = would_blocks + 1u64
+                            } else if std.sys.IoError.is_interrupted(e) {
+                                interrupts = interrupts + 1u64
+                            } else {
+                                fail e
+                            }
+                        },
+                    }
+                }
+            } else if ev.token == t_server {
+                if ev.writable && server_from < server_tx.len() {
+                    let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(server, server_tx, server_from)?) } catch { e => .Err(e) }
+                    match res {
+                        .Ok(n) => server_from = server_from + n,
+                        .Err(e) => {
+                            if proto_is_would_block(e) {
+                                would_blocks = would_blocks + 1u64
+                            } else if std.sys.IoError.is_interrupted(e) {
+                                interrupts = interrupts + 1u64
+                            } else {
+                                fail e
+                            }
+                        },
+                    }
+                }
+                if ev.readable {
+                    let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(server, mut server_rx, 64u64)?) } catch { e => .Err(e) }
+                    match res {
+                        .Ok(n) => {
+                            if n == 0u64 {
+                                fail std.sys.io(std.sys.IoKind.UnexpectedEof, "server eof")
+                            }
+                            let moved = proto_parse_frames(mut server_rx, mut server_tx)
+                            server_frames = server_frames + moved
+                        },
+                        .Err(e) => {
+                            if proto_is_would_block(e) {
+                                would_blocks = would_blocks + 1u64
+                            } else if std.sys.IoError.is_interrupted(e) {
+                                interrupts = interrupts + 1u64
+                            } else {
+                                fail e
+                            }
+                        },
+                    }
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+    if stall_active {
+        proto_stall_read(state, sraw, false)?
+    }
+    proto_stall_write(state, sraw, false)?
+    assert iterations < 4096u32
+    assert client_from == client_tx.len()
+    assert server_frames == 2u64
+    assert server_from == server_tx.len()
+    assert client_rx.len() == client_tx.len()
+    assert std.bytes.eq(client_rx.view_of(), client_tx.view_of())
+    let hash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < client_rx.len() {
+        hash = proto_mix(hash, client_rx.view_of()[i].to_u64())
+        i = i + 1u64
+    }
+    ProtoOutcome {
+        hash: hash,
+        waits: waits,
+        interrupts: interrupts,
+        would_blocks: would_blocks,
+        frames: server_frames,
+    }
+}
+
+fn proto_assert_clean(state: std.sync.Shared<std.sync.Mutex<hema.sim.ByteStreamSim>>) {
+    let fds = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, u64>(state, |mut sim: hema.sim.ByteStreamSim| sim.open_fds())
+    let conns = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, u64>(state, |mut sim: hema.sim.ByteStreamSim| sim.active_connections())
+    let bytes = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, u64>(state, |mut sim: hema.sim.ByteStreamSim| sim.buffered_bytes())
+    assert fds == 0u64
+    assert conns == 0u64
+    assert bytes == 0u64
+}
+
+test "byte stream framed protocol survives faults and replays deterministically" {
+    let cfg = hema.sim.ByteStreamConfig {
+        ring_bytes_max: 16u32,
+        chunk_bytes_max: 1u32,
+        partial_num: 1u32,
+        partial_den: 5u32,
+        interrupt_num: 0u32,
+        interrupt_den: 1u32,
+        poll_interrupt_num: 1u32,
+        poll_interrupt_den: 4u32,
+        latency_ns_min: 1u64,
+        latency_ns_max: 4u64,
+    }
+    let s1 = std.sync.Shared.new_mutex<hema.sim.ByteStreamSim>(hema.sim.ByteStreamSim.new(1234u64, cfg))
+    defer std.sync.Shared.release_mutex<hema.sim.ByteStreamSim>(move s1)
+    let a = provide {
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        ByteStreamPoll(s1),
+        ByteStreamNet(s1),
+    } {
+        let o = proto_run(s1, true)?
+        proto_assert_clean(s1)
+        o
+    }
+    let s2 = std.sync.Shared.new_mutex<hema.sim.ByteStreamSim>(hema.sim.ByteStreamSim.new(1234u64, cfg))
+    defer std.sync.Shared.release_mutex<hema.sim.ByteStreamSim>(move s2)
+    let b = provide {
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        ByteStreamPoll(s2),
+        ByteStreamNet(s2),
+    } {
+        let o = proto_run(s2, true)?
+        proto_assert_clean(s2)
+        o
+    }
+    assert a == b
+    assert a.frames == 2u64
+    assert a.waits > 0u64
+    assert a.would_blocks > 0u64
+    assert a.interrupts > 0u64
+    let s3 = std.sync.Shared.new_mutex<hema.sim.ByteStreamSim>(hema.sim.ByteStreamSim.new(77u64, cfg))
+    defer std.sync.Shared.release_mutex<hema.sim.ByteStreamSim>(move s3)
+    let c = provide {
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        ByteStreamPoll(s3),
+        ByteStreamNet(s3),
+    } {
+        let o = proto_run(s3, true)?
+        proto_assert_clean(s3)
+        o
+    }
+    let s4 = std.sync.Shared.new_mutex<hema.sim.ByteStreamSim>(hema.sim.ByteStreamSim.new(77u64, cfg))
+    defer std.sync.Shared.release_mutex<hema.sim.ByteStreamSim>(move s4)
+    let d = provide {
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        ByteStreamPoll(s4),
+        ByteStreamNet(s4),
+    } {
+        let o = proto_run(s4, true)?
+        proto_assert_clean(s4)
+        o
+    }
+    assert c == d
+    assert c.frames == 2u64
+    assert c.would_blocks > 0u64
+    assert c.interrupts > 0u64
+}
+
+test "byte stream net maps interrupted connect to EINTR" {
+    let cfg = hema.sim.ByteStreamConfig {
+        ring_bytes_max: 16u32,
+        chunk_bytes_max: 8u32,
+        partial_num: 0u32,
+        partial_den: 1u32,
+        interrupt_num: 1u32,
+        interrupt_den: 1u32,
+        poll_interrupt_num: 0u32,
+        poll_interrupt_den: 1u32,
+        latency_ns_min: 0u64,
+        latency_ns_max: 1u64,
+    }
+    let state = std.sync.Shared.new_mutex<hema.sim.ByteStreamSim>(hema.sim.ByteStreamSim.new(3u64, cfg))
+    defer std.sync.Shared.release_mutex<hema.sim.ByteStreamSim>(move state)
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        ByteStreamPoll(state),
+        ByteStreamNet(state),
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let interrupted: bool = try {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            std.sys.Net.close_quiet(move fd)
+            false
+        } catch { e => std.sys.IoError.is_interrupted(e) }
+        assert interrupted
+    }
+    proto_assert_clean(state)
+}
+
+test "byte stream mid-frame eof and reset leave no leaks" {
+    let cfg = hema.sim.ByteStreamConfig {
+        ring_bytes_max: 32u32,
+        chunk_bytes_max: 1u32,
+        partial_num: 0u32,
+        partial_den: 1u32,
+        interrupt_num: 0u32,
+        interrupt_den: 1u32,
+        poll_interrupt_num: 0u32,
+        poll_interrupt_den: 1u32,
+        latency_ns_min: 0u64,
+        latency_ns_max: 1u64,
+    }
+    let state = std.sync.Shared.new_mutex<hema.sim.ByteStreamSim>(hema.sim.ByteStreamSim.new(9u64, cfg))
+    defer std.sync.Shared.release_mutex<hema.sim.ByteStreamSim>(move state)
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        ByteStreamPoll(state),
+        ByteStreamNet(state),
+    } {
+        let tx = std.bytes.Bytes.new()
+        tx.push_u32_be(8u32)
+        tx.push_str("ab")
+
+        // Pair 1: mid-frame EOF after partial data.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server, true)?
+        let sent1: u64 = 0u64
+        while sent1 < tx.len() {
+            let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(client, tx, sent1)?) } catch { e => .Err(e) }
+            match res {
+                .Ok(n) => sent1 = sent1 + n,
+                .Err(e) => {
+                    if !proto_is_would_block(e) && !std.sys.IoError.is_interrupted(e) {
+                        fail e
+                    }
+                },
+            }
+        }
+        let rx1 = std.bytes.Bytes.new()
+        let got1: u64 = 0u64
+        while got1 < tx.len() {
+            let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(server, mut rx1, 64u64)?) } catch { e => .Err(e) }
+            match res {
+                .Ok(n) => got1 = got1 + n,
+                .Err(e) => {
+                    if !proto_is_would_block(e) {
+                        fail e
+                    }
+                },
+            }
+        }
+        let parsed1 = std.bytes.Bytes.new()
+        assert proto_parse_frames(mut rx1, mut parsed1) == 0u64
+        assert rx1.len() == tx.len()
+        assert parsed1.len() == 0u64
+        std.sys.Net.shutdown_write(client)?
+        let eof_tries: u32 = 0u32
+        let saw_eof: bool = false
+        while !saw_eof && eof_tries < 32u32 {
+            eof_tries = eof_tries + 1u32
+            let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(server, mut rx1, 64u64)?) } catch { e => .Err(e) }
+            match res {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        saw_eof = true
+                    }
+                },
+                .Err(e) => {
+                    if !proto_is_would_block(e) {
+                        fail e
+                    }
+                },
+            }
+        }
+        assert saw_eof
+        assert rx1.len() == tx.len()
+
+        // Pair 2: mid-frame RST surfaces ConnectionReset.
+        let listener2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener2)
+        let port2 = std.sys.Net.local_port(listener2)?
+        let client2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port2), .None)?
+        defer std.sys.Net.close_quiet(move client2)
+        std.sys.Net.set_nonblocking(client2, true)?
+        let server2 = std.sys.Net.accept_nonblocking(listener2)?
+        defer std.sys.Net.close_quiet(move server2)
+        std.sys.Net.set_nonblocking(server2, true)?
+        let sent2: u64 = 0u64
+        while sent2 < tx.len() {
+            let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(client2, tx, sent2)?) } catch { e => .Err(e) }
+            match res {
+                .Ok(n) => sent2 = sent2 + n,
+                .Err(e) => {
+                    if !proto_is_would_block(e) && !std.sys.IoError.is_interrupted(e) {
+                        fail e
+                    }
+                },
+            }
+        }
+        let rx2 = std.bytes.Bytes.new()
+        let got2: u64 = 0u64
+        while got2 < tx.len() {
+            let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(server2, mut rx2, 64u64)?) } catch { e => .Err(e) }
+            match res {
+                .Ok(n) => got2 = got2 + n,
+                .Err(e) => {
+                    if !proto_is_would_block(e) {
+                        fail e
+                    }
+                },
+            }
+        }
+        let raw_c2 = raw_of(client2)
+        let reset_res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<(), hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.reset_fd(raw_c2),
+        )
+        match reset_res {
+            .Ok(v) => v,
+            .Err(e) => fail map_stream_error(e),
+        }
+        let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(server2, mut rx2, 64u64)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == std.sys.IoKind.Other { code: std.os.ECONNRESET },
+        }
+        assert rx2.len() == tx.len()
+    }
+    let fds = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, u64>(state, |mut sim: hema.sim.ByteStreamSim| sim.open_fds())
+    let conns = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, u64>(state, |mut sim: hema.sim.ByteStreamSim| sim.active_connections())
+    let bytes = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, u64>(state, |mut sim: hema.sim.ByteStreamSim| sim.buffered_bytes())
+    assert fds == 0u64
+    assert conns == 0u64
+    assert bytes == 0u64
+}
+
+test "byte stream poll level writable and interruption flags" {
+    let cfg = hema.sim.ByteStreamConfig {
+        ring_bytes_max: 32u32,
+        chunk_bytes_max: 8u32,
+        partial_num: 0u32,
+        partial_den: 1u32,
+        interrupt_num: 0u32,
+        interrupt_den: 1u32,
+        poll_interrupt_num: 1u32,
+        poll_interrupt_den: 2u32,
+        latency_ns_min: 0u64,
+        latency_ns_max: 1u64,
+    }
+    let state = std.sync.Shared.new_mutex<hema.sim.ByteStreamSim>(hema.sim.ByteStreamSim.new(5u64, cfg))
+    defer std.sync.Shared.release_mutex<hema.sim.ByteStreamSim>(move state)
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        ByteStreamPoll(state),
+        ByteStreamNet(state),
+    } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let craw = raw_of(client)
+        let tok = std.sys.Token { raw: 7u64 }
+        std.sys.Poll.register(mut poll, craw, tok, std.sys.Interest.of(.Writable))?
+        let out = Vec.with_capacity<std.sys.PollEvent>(8u64)
+        let ready_count: u64 = 0u64
+        let tries: u32 = 0u32
+        while ready_count < 3u64 && tries < 32u32 {
+            tries = tries + 1u32
+            let n = std.sys.Poll.wait(mut poll, mut out, .Some(0u64))?
+            if n > 0u64 {
+                ready_count = ready_count + 1u64
+                assert out[0u64].token == tok
+                assert out[0u64].writable
+            }
+        }
+        assert ready_count == 3u64
+        std.sys.Poll.deregister(mut poll, craw)?
+
+        // Interruption: wait returns 0 with was_interrupted true, then clears next wait.
+        let saw_interrupt: bool = false
+        let saw_clear: bool = false
+        let k: u32 = 0u32
+        while !(saw_interrupt && saw_clear) && k < 64u32 {
+            k = k + 1u32
+            let n = std.sys.Poll.wait(mut poll, mut out, .Some(0u64))?
+            if poll.was_interrupted() {
+                assert n == 0u64
+                saw_interrupt = true
+            } else {
+                saw_clear = true
+            }
+        }
+        assert saw_interrupt
+        assert saw_clear
+    }
+}

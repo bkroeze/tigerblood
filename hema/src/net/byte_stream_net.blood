@@ -1,0 +1,283 @@
+// std.sys.Net test layer backed by the pure hema.sim.ByteStreamSim.
+//
+// Pair with ByteStreamPoll + std.sys.Poll.Test + std.sys.Clock.Test.
+namespace hema.net
+
+fn map_stream_error(e: hema.sim.ByteStreamError) -> std.sys.IoError {
+    match e {
+        .NoCapacity => std.sys.io(std.sys.IoKind.Invalid, "byte-stream capacity"),
+        .InvalidFd => std.sys.io(std.sys.IoKind.Invalid, "byte-stream fd"),
+        .WouldBlock => std.sys.io(std.sys.IoKind.WouldBlock, "byte-stream wouldblock"),
+        .ConnectionReset => std.sys.io_of(std.os.ECONNRESET, "byte-stream reset"),
+        .BrokenPipe => std.sys.io(std.sys.IoKind.BrokenPipe, "byte-stream broken pipe"),
+        .Interrupted => std.sys.io_of(std.os.EINTR, "byte-stream interrupted"),
+        .ConnectionRefused => std.sys.io_of(std.os.ECONNREFUSED, "byte-stream refused"),
+        .NotConnected => std.sys.io(std.sys.IoKind.Invalid, "byte-stream not connected"),
+        .InvalidArgument => std.sys.io(std.sys.IoKind.Invalid, "byte-stream argument"),
+        .NotSupported => std.sys.io_of(std.os.ENOTSUP, "byte-stream unsupported"),
+    }
+}
+
+fn raw_of(fd: std.os.Fd) -> i32 {
+    fd.borrow().raw_fd()
+}
+
+pub layer ByteStreamNet(
+    state: std.sync.Shared<std.sync.Mutex<hema.sim.ByteStreamSim>>,
+): std.sys.Net needs { std.sys.Clock } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = family
+        if kind != .Stream {
+            fail std.sys.io_of(std.os.ENOTSUP, "byte-stream datagram")
+        }
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<i32, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.open_socket(),
+        )
+        match res {
+            .Ok(raw) => std.os.from_raw(raw),
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = options
+        let port = std.sys.SocketAddr.port(addr)
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<i32, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.listen(port),
+        )
+        match res {
+            .Ok(raw) => std.os.from_raw(raw),
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let raw = raw_of(listener)
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<i32, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.accept(raw),
+        )
+        match res {
+            .Ok(fd) => std.os.from_raw(fd),
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let raw = raw_of(listener)
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<i32, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.accept(raw),
+        )
+        match res {
+            .Ok(fd) => std.os.from_raw(fd),
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = timeout
+        let port = std.sys.SocketAddr.port(addr)
+        let now = std.sys.Clock.now()
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<i32, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.connect(port, now),
+        )
+        match res {
+            .Ok(fd) => std.os.from_raw(fd),
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let port = std.sys.SocketAddr.port(addr)
+        let now = std.sys.Clock.now()
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<i32, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.connect(port, now),
+        )
+        match res {
+            .Ok(raw) => std.os.TcpConnectStart.Connected { fd: std.os.from_raw(raw) },
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = raw_of(fd)
+    }
+
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        let raw = raw_of(fd)
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<(), hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.set_nonblocking(raw, on),
+        )
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        let raw = raw_of(fd)
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<u16, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.local_port(raw),
+        )
+        match res {
+            .Ok(port) => port,
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() == 0u64 {
+            return ()
+        }
+        let raw = raw_of(fd)
+        let now = std.sys.Clock.now()
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<(), hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.send_all(raw, bytes, now),
+        )
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let len = tx.len()
+        if from > len {
+            fail std.sys.io(std.sys.IoKind.Invalid, "byte-stream send_from offset")
+        }
+        if from == len {
+            return 0u64
+        }
+        let slice = tx.view_range(from, len)
+        let raw = raw_of(fd)
+        let now = std.sys.Clock.now()
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<u64, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.send_from(raw, slice, now),
+        )
+        match res {
+            .Ok(n) => n,
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let raw = raw_of(fd)
+        let now = std.sys.Clock.now()
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<u64, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.send_vec2(raw, a, b, now),
+        )
+        match res {
+            .Ok(n) => n,
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn try_sendfile_os(
+        fd: std.os.Fd,
+        file: std.sys.NativeFileFd,
+        offset: u64,
+        len: u64,
+    ) -> Option<u64> fails { std.sys.IoError } {
+        let _ = fd
+        let _ = file
+        let _ = offset
+        let _ = len
+        Option.None
+    }
+
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        let _ = fd
+        Option.None
+    }
+
+    fn recv_upto(
+        fd: std.os.Fd,
+        mut into: std.bytes.Bytes,
+        max_bytes: u64,
+    ) -> u64 fails { std.sys.IoError } {
+        if max_bytes == 0u64 {
+            return 0u64
+        }
+        let raw = raw_of(fd)
+        let now = std.sys.Clock.now()
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<u64, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.recv_upto(raw, mut into, max_bytes, now),
+        )
+        match res {
+            .Ok(n) => n,
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        let raw = raw_of(fd)
+        let now = std.sys.Clock.now()
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<u64, hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.readable_bytes(raw, now),
+        )
+        match res {
+            .Ok(n) => n,
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = raw_of(fd)
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<(), hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.shutdown_write(raw),
+        )
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        let _ = fd
+        let _ = addr
+        fail std.sys.io_of(std.os.ENOTSUP, "byte-stream bind")
+    }
+
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let _ = fd
+        let _ = addr
+        let _ = bytes
+        fail std.sys.io_of(std.os.ENOTSUP, "byte-stream send_to")
+    }
+
+    fn recv_from(
+        fd: std.os.Fd,
+        mut into: std.bytes.Bytes,
+        max: u64,
+    ) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let _ = fd
+        let _ = into
+        let _ = max
+        fail std.sys.io_of(std.os.ENOTSUP, "byte-stream recv_from")
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = std.os.into_raw(move fd)
+        let res = std.sync.Shared.with_mutex<hema.sim.ByteStreamSim, Result<(), hema.sim.ByteStreamError>>(
+            state,
+            |mut sim: hema.sim.ByteStreamSim| sim.close_fd(raw),
+        )
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail map_stream_error(e),
+        }
+    }
+}

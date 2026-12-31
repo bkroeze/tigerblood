@@ -1,0 +1,240 @@
+namespace hema.sim
+
+@overflow(wrap)
+fn mix_hash(h: u64, b: u64) -> u64 {
+    h * 131u64 + b
+}
+
+fn bs_same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn connect_retry(mut sim: ByteStreamSim, port: u16) -> Result<i32, ByteStreamError> {
+    let attempts: u32 = 0u32
+    while attempts < 64u32 {
+        match sim.connect(port, 0u64) {
+            .Ok(fd) => return .Ok(fd),
+            .Err(.Interrupted) => attempts = attempts + 1u32,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Err(.Interrupted)
+}
+
+fn accept_retry(mut sim: ByteStreamSim, listener: i32) -> Result<i32, ByteStreamError> {
+    let attempts: u32 = 0u32
+    while attempts < 64u32 {
+        match sim.accept(listener) {
+            .Ok(fd) => return .Ok(fd),
+            .Err(.Interrupted) => attempts = attempts + 1u32,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Err(.Interrupted)
+}
+
+fn script_run(seed: u64) -> Result<u64, ByteStreamError> {
+    let cfg = ByteStreamConfig {
+        ring_bytes_max: 9u32,
+        chunk_bytes_max: 3u32,
+        partial_num: 1u32,
+        partial_den: 5u32,
+        interrupt_num: 1u32,
+        interrupt_den: 7u32,
+        poll_interrupt_num: 1u32,
+        poll_interrupt_den: 5u32,
+        latency_ns_min: 2u64,
+        latency_ns_max: 6u64,
+    }
+    let sim = ByteStreamSim.new(seed, cfg)
+    let listener = sim.listen(0u16)?
+    let port = sim.local_port(listener)?
+    let client = connect_retry(mut sim, port)?
+    let server = accept_retry(mut sim, listener)?
+    let payload: [u8] = "abcdefghij"
+    let sent: u64 = 0u64
+    let got = std.bytes.Bytes.new()
+    let clock_ns: u64 = 0u64
+    let budget: u32 = 0u32
+    while got.len() < payload.len() && budget < 1024u32 {
+        budget = budget + 1u32
+        let now = clock_ns + budget.to_u64() * 4u64
+        if sent < payload.len() {
+            match sim.send_from(client, payload[sent..payload.len()], now) {
+                .Ok(n) => sent = sent + n,
+                .Err(.WouldBlock) => (),
+                .Err(.Interrupted) => (),
+                .Err(e) => return .Err(e),
+            }
+        }
+        if sent > 0u64 {
+            match sim.recv_upto(server, mut got, 64u64, now) {
+                .Ok(n) => (),
+                .Err(.WouldBlock) => (),
+                .Err(.Interrupted) => (),
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    assert sent == payload.len()
+    assert got.len() == payload.len()
+    assert bs_same_bytes(got.view_of(), payload)
+    let hash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < got.len() {
+        hash = mix_hash(hash, got.view_of()[i].to_u64())
+        i = i + 1u64
+    }
+    sim.close_fd(server)?
+    sim.close_fd(client)?
+    sim.close_fd(listener)?
+    assert sim.open_fds() == 0u64
+    assert sim.active_connections() == 0u64
+    assert sim.buffered_bytes() == 0u64
+    .Ok(hash)
+}
+
+test "byte stream one-byte splits wouldblock stalls and eof" {
+    let cfg = ByteStreamConfig {
+        ring_bytes_max: 8u32,
+        chunk_bytes_max: 1u32,
+        partial_num: 0u32,
+        partial_den: 1u32,
+        interrupt_num: 0u32,
+        interrupt_den: 1u32,
+        poll_interrupt_num: 0u32,
+        poll_interrupt_den: 1u32,
+        latency_ns_min: 0u64,
+        latency_ns_max: 1u64,
+    }
+    let sim = ByteStreamSim.new(7u64, cfg)
+    let listener = sim.listen(0u16)?
+    let port = sim.local_port(listener)?
+    assert port >= BYTE_STREAM_PORT_BASE
+    let client = sim.connect(port, 0u64)?
+    let server = sim.accept(listener)?
+    assert sim.open_fds() == 3u64
+    let payload: [u8] = "abcde"
+    sim.send_all(client, payload, 0u64)?
+    assert sim.buffered_bytes() == 5u64
+    let out = std.bytes.Bytes.new()
+    let got: u64 = 0u64
+    while got < payload.len() {
+        let n = sim.recv_upto(server, mut out, 8u64, 0u64)?
+        assert n == 1u64
+        got = got + n
+    }
+    assert bs_same_bytes(out.view_of(), payload)
+
+    let extra: [u8] = "0123456789"
+    let sent: u64 = 0u64
+    let blocked: bool = false
+    out.clear()
+    while sent < extra.len() {
+        match sim.send_from(client, extra[sent..extra.len()], 0u64) {
+            .Ok(n) => sent = sent + n,
+            .Err(.WouldBlock) => {
+                blocked = true
+                break
+            },
+            .Err(_) => assert false,
+        }
+    }
+    assert blocked
+    assert sent == 8u64
+    assert sim.buffered_bytes() == 8u64
+    let drained: u64 = 0u64
+    while drained < 8u64 {
+        let n = sim.recv_upto(server, mut out, 8u64, 0u64)?
+        drained = drained + n
+    }
+    assert bs_same_bytes(out.view_of(), "01234567")
+    out.clear()
+    sim.send_all(client, extra[8u64..10u64], 0u64)?
+    let tail: u64 = 0u64
+    while tail < 2u64 {
+        let n = sim.recv_upto(server, mut out, 8u64, 0u64)?
+        tail = tail + n
+    }
+    assert bs_same_bytes(out.view_of(), "89")
+
+    // Half-open read stall hides readiness and turns reads into WouldBlock.
+    out.clear()
+    sim.set_read_stall(server, true)?
+    sim.send_all(client, "xy", 0u64)?
+    let stalled = sim.readiness(server, 0u64)
+    assert !stalled.readable
+    assert !stalled.hangup
+    assert sim.buffered_bytes() == 2u64
+    match sim.recv_upto(server, mut out, 8u64, 0u64) {
+        .Err(.WouldBlock) => assert true,
+        _ => assert false,
+    }
+    sim.set_read_stall(server, false)?
+    let ready = sim.readiness(server, 0u64)
+    assert ready.readable
+    let stalled_read: u64 = 0u64
+    while stalled_read < 2u64 {
+        let n = sim.recv_upto(server, mut out, 8u64, 0u64)?
+        stalled_read = stalled_read + n
+    }
+    assert bs_same_bytes(out.view_of(), "xy")
+
+    sim.shutdown_write(client)?
+    let eof_ready = sim.readiness(server, 0u64)
+    assert eof_ready.readable
+    assert eof_ready.hangup
+    let eof = sim.recv_upto(server, mut out, 8u64, 0u64)?
+    assert eof == 0u64
+
+    sim.close_fd(server)?
+    sim.close_fd(client)?
+    sim.close_fd(listener)?
+    assert sim.open_fds() == 0u64
+    assert sim.active_connections() == 0u64
+    assert sim.buffered_bytes() == 0u64
+}
+
+test "byte stream reset rejects peer reads and releases resources" {
+    let sim = ByteStreamSim.new(13u64, ByteStreamConfig.default())
+    let listener = sim.listen(4242u16)?
+    let client = sim.connect(4242u16, 0u64)?
+    let server = sim.accept(listener)?
+    sim.send_all(client, "part", 0u64)?
+    sim.reset_fd(client)?
+    let out = std.bytes.Bytes.new()
+    match sim.recv_upto(server, mut out, 16u64, 0u64) {
+        .Err(.ConnectionReset) => assert true,
+        _ => assert false,
+    }
+    let r = sim.readiness(server, 0u64)
+    assert r.readable
+    assert r.hangup
+    assert r.failed
+    sim.close_fd(client)?
+    sim.close_fd(server)?
+    sim.close_fd(listener)?
+    assert sim.open_fds() == 0u64
+    assert sim.active_connections() == 0u64
+    assert sim.buffered_bytes() == 0u64
+}
+
+test "byte stream replay is byte-identical for identical seeds" {
+    let a = script_run(1234u64)?
+    let b = script_run(1234u64)?
+    assert a == b
+    let c = script_run(1235u64)?
+    let d = script_run(1235u64)?
+    assert c == d
+    assert script_run(1234u64)? == a
+}
