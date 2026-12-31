@@ -29,6 +29,7 @@ tigerblood/
 ├── .check_purity.conf          # purity core paths + workspace source roots
 ├── docs/
 │   ├── DST_PLAN.md             # This plan
+│   ├── INTEGRATION.md          # Consumer dependency/wiring/verify guide
 │   └── TOOLCHAIN.md            # Toolchain pin + purity boundary
 ├── hema/                       # Pure library package (no main, caps: [])
 │   ├── package.blood
@@ -36,13 +37,17 @@ tigerblood/
 │       ├── core/               # Host-free deterministic state machines
 │       │   ├── invariants.blood    # assert_true, div helpers, verify_static_invariants
 │       │   └── env.blood           # StepContext, Outbox, SimEvent, EventKind
-│       └── sim/                # VOPR-style DST primitives
-│           ├── u64_io.blood        # parse_u64 / format_u64
-│           ├── prng.blood          # SplitMix64, integer probabilities, [v2] SwarmConfig
-│           ├── events.blood        # Fixed-capacity min-heap EventQueue
-│           ├── network.blood       # PacketSimulator (u32 slab, drops/dup/reorder/partitions)
-│           ├── storage.blood       # [v2] Crash-consistent SimStorage
-│           └── clock.blood         # [v2] Per-node clock skew/jumps
+│       ├── sim/                # VOPR-style DST primitives
+│       │   ├── u64_io.blood        # parse_u64 / format_u64
+│       │   ├── prng.blood          # SplitMix64, integer probabilities, [v2] SwarmConfig
+│       │   ├── events.blood        # Fixed-capacity min-heap EventQueue
+│       │   ├── network.blood       # PacketSimulator (u32 slab, drops/dup/reorder/partitions)
+│       │   ├── byte_stream.blood   # Deterministic TCP-like byte-stream fault simulator
+│       │   ├── storage.blood       # [v2] Crash-consistent SimStorage
+│       │   └── clock.blood         # [v2] Per-node clock skew/jumps
+│       └── net/               # Non-pure std.sys.Net/Poll test layers
+│           ├── byte_stream_net.blood
+│           └── byte_stream_poll.blood
 ├── hema-sim/                   # Executable toy_rsm demo (depends on hema via .Path)
 │   ├── package.blood
 │   └── src/

@@ -33,7 +33,9 @@ not reference host services or unsafe escape hatches:
 `scripts/check_purity.sh` enforces this boundary and the zero-warning gate.
 `.check_purity.conf` maps the workspace paths (`core=hema/src/core hema/src/sim`,
 `sources=hema/src hema-sim/src`); pass repeatable `--core <path>` flags and/or
-`--skip-per-module` when running the gate against another workspace. Host
-adapters stay outside `hema`: the demo keeps host I/O in
+`--skip-per-module` when running the gate against another workspace.
+
+Host adapters stay outside `hema`: the demo keeps host I/O in
 `hema-sim/src/sim/main.blood`, while reusable simulation primitives live in
-`hema/src/sim/`.
+`hema/src/sim/`. External dependency wiring, test-layer usage, and `pkg/verify`
+composition are covered in `docs/INTEGRATION.md`.

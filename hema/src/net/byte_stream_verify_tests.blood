@@ -1,0 +1,211 @@
+namespace hema.net
+
+const VF_PAYLOAD: str = "hema-verify-bytestream-ok"
+
+@derive(Copy, Eq, Show)
+pub struct VfOutcome {
+    pub digest: u64,
+    pub sent: u64,
+    pub recv: u64,
+    pub would_blocks: u64,
+    pub interrupts: u64,
+    pub fds_left: u64,
+    pub conns_left: u64,
+    pub bytes_left: u64,
+}
+
+@overflow(wrap)
+fn vf_mix(h: u64, b: u64) -> u64 {
+    h * 131u64 + b
+}
+
+fn vf_connect_retry(
+    mut sim: hema.sim.ByteStreamSim,
+    port: u16,
+) -> Result<i32, hema.sim.ByteStreamError> {
+    let attempts: u32 = 0u32
+    while attempts < 256u32 {
+        match sim.connect(port, 0u64) {
+            .Ok(fd) => return .Ok(fd),
+            .Err(.Interrupted) => attempts = attempts + 1u32,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Err(.Interrupted)
+}
+
+fn vf_accept_retry(
+    mut sim: hema.sim.ByteStreamSim,
+    listener: i32,
+) -> Result<i32, hema.sim.ByteStreamError> {
+    let attempts: u32 = 0u32
+    while attempts < 256u32 {
+        match sim.accept(listener) {
+            .Ok(fd) => return .Ok(fd),
+            .Err(.Interrupted) => attempts = attempts + 1u32,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Err(.Interrupted)
+}
+
+fn vf_outcome_ok(o: VfOutcome) -> bool {
+    if o.sent != VF_PAYLOAD.len() {
+        return false
+    }
+    if o.recv != VF_PAYLOAD.len() {
+        return false
+    }
+    if o.fds_left != 0u64 {
+        return false
+    }
+    if o.conns_left != 0u64 {
+        return false
+    }
+    o.bytes_left == 0u64
+}
+
+fn vf_run(
+    seed: u64,
+    cfg: hema.sim.ByteStreamConfig,
+) -> Result<VfOutcome, hema.sim.ByteStreamError> {
+    let sim = hema.sim.ByteStreamSim.new(seed, cfg)
+    let listener = sim.listen(0u16)?
+    let port = sim.local_port(listener)?
+    let client = vf_connect_retry(mut sim, port)?
+    let server = vf_accept_retry(mut sim, listener)?
+    let payload: [u8] = VF_PAYLOAD
+    let rx = std.bytes.Bytes.new()
+    let sent: u64 = 0u64
+    let would_blocks: u64 = 0u64
+    let interrupts: u64 = 0u64
+    let budget: u32 = 0u32
+    while rx.len() < payload.len() && budget < 4096u32 {
+        budget = budget + 1u32
+        let now = budget.to_u64() * 2u64
+        if sent < payload.len() {
+            match sim.send_from(client, payload[sent..payload.len()], now) {
+                .Ok(n) => sent = sent + n,
+                .Err(.WouldBlock) => would_blocks = would_blocks + 1u64,
+                .Err(.Interrupted) => interrupts = interrupts + 1u64,
+                .Err(e) => return .Err(e),
+            }
+        }
+        match sim.recv_upto(server, mut rx, 64u64, now) {
+            .Ok(_) => (),
+            .Err(.WouldBlock) => would_blocks = would_blocks + 1u64,
+            .Err(.Interrupted) => interrupts = interrupts + 1u64,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let digest: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rx.len() {
+        digest = vf_mix(digest, rx.view_of()[i].to_u64())
+        i = i + 1u64
+    }
+    sim.close_fd(server)?
+    sim.close_fd(client)?
+    sim.close_fd(listener)?
+    .Ok(VfOutcome {
+        digest: digest,
+        sent: sent,
+        recv: rx.len(),
+        would_blocks: would_blocks,
+        interrupts: interrupts,
+        fds_left: sim.open_fds(),
+        conns_left: sim.active_connections(),
+        bytes_left: sim.buffered_bytes(),
+    })
+}
+
+test "verify.property composes with hema prng and ByteStreamSim faults" (seed: u64) {
+    verify.property(seed: seed, trials: 32u64, name: "hema_byte_stream_property") { mut t =>
+        let run_seed = t.draw<u64>()
+        let ring = 4u32 + t.pick(13u64).to_u32()
+        let chunk = 1u32 + t.pick(4u64).to_u32()
+        let partial_num = t.pick(4u64).to_u32()
+        let interrupt_num = t.pick(4u64).to_u32()
+        let lat_min = t.pick(4u64)
+        let lat_max = lat_min + 1u64 + t.pick(3u64)
+        let cfg = hema.sim.ByteStreamConfig {
+            ring_bytes_max: ring,
+            chunk_bytes_max: chunk,
+            partial_num: partial_num,
+            partial_den: 4u32,
+            interrupt_num: interrupt_num,
+            interrupt_den: 4u32,
+            poll_interrupt_num: 0u32,
+            poll_interrupt_den: 1u32,
+            latency_ns_min: lat_min,
+            latency_ns_max: lat_max,
+        }
+        match (vf_run(run_seed, cfg), vf_run(run_seed, cfg)) {
+            (.Ok(a), .Ok(b)) => a == b && vf_outcome_ok(a),
+            _ => false,
+        }
+    }
+}
+
+test "verify ReachTracker tracks hema byte stream fault coverage" {
+    let reach = verify.ReachTracker.new()
+    let proof = verify.simulate_with(
+        "hema_byte_stream_faults",
+        verify.CampaignOptions {
+            seed: 2026u64,
+            trials: 64u64,
+            shrink_replays: 64u64,
+            name: "hema_byte_stream_faults",
+        },
+        mut reach,
+        |mut t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let run_seed = t.draw<u64>()
+            let ring = 4u32 + t.pick(5u64).to_u32()
+            let chunk = 1u32 + t.pick(2u64).to_u32()
+            let partial_num = t.pick(4u64).to_u32()
+            let interrupt_num = t.pick(4u64).to_u32()
+            let cfg = hema.sim.ByteStreamConfig {
+                ring_bytes_max: ring,
+                chunk_bytes_max: chunk,
+                partial_num: partial_num,
+                partial_den: 4u32,
+                interrupt_num: interrupt_num,
+                interrupt_den: 4u32,
+                poll_interrupt_num: 0u32,
+                poll_interrupt_den: 1u32,
+                latency_ns_min: 0u64,
+                latency_ns_max: 1u64,
+            }
+            rt.expect(.Always, "cleanup")
+            rt.expect(.Sometimes, "would_block")
+            rt.expect(.Sometimes, "interrupted")
+            match vf_run(run_seed, cfg) {
+                .Ok(o) => {
+                    let _ = rt.always(
+                        "cleanup",
+                        o.fds_left == 0u64 && o.conns_left == 0u64 && o.bytes_left == 0u64,
+                    )
+                    let _ = rt.sometimes("would_block", o.would_blocks > 0u64)
+                    let _ = rt.sometimes("interrupted", o.interrupts > 0u64)
+                    if vf_outcome_ok(o) {
+                        verify.Check.Pass
+                    } else {
+                        verify.Check.fail(
+                            "vf_run",
+                            verify.FailureKind.Custom("byte_stream"),
+                            "byte-stream round trip left bytes or leaked resources",
+                        )
+                    }
+                },
+                .Err(e) => verify.Check.fail(
+                    "vf_run",
+                    verify.FailureKind.Custom("byte_stream"),
+                    "byte-stream run failed: ${e}",
+                ),
+            }
+        },
+    )
+    proof.assert_ok()
+    reach.assert_all()
+    assert verify.ReachTracker.sites_len(reach) >= 3u64
+}
