@@ -75,3 +75,24 @@ test "event queue replay is identical for identical schedule" {
     assert seen == 64u32
     assert b.is_empty()
 }
+
+test "event queue with_capacity and custom tagged events" {
+    let q = EventQueue.with_capacity(3u64)
+    assert q.capacity() == 3u64
+    assert EventQueue.capacity(EventQueue.new()) == EVENT_QUEUE_MAX.to_u64()
+    let s1 = q.schedule_custom(20u64, 9001u32, 123u64)
+    let s2 = q.schedule(10u64, hema.core.EventKind.Custom(42u32), 7u32, 1u32, 2u32, 3u32, 456u64)
+    assert s1 == 0u64
+    assert s2 == 1u64
+    assert q.len() == 2u64
+    let e1 = q.pop() ?? assert false
+    assert e1.kind == .Custom(42)
+    assert e1.deliver_tick == 10u64
+    assert e1.node_id == 7u32
+    assert e1.arg == 456u64
+    let e2 = q.pop() ?? assert false
+    assert e2.kind == .Custom(9001)
+    assert e2.deliver_tick == 20u64
+    assert e2.arg == 123u64
+    assert q.pop() is .None
+}

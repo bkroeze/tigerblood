@@ -31,3 +31,30 @@ test "step context carries tick and node" {
     assert ctx.now_ticks == 42u64
     assert ctx.node_id == 3u32
 }
+
+test "outbox with_capacity keeps fixed configured bound and custom tag" {
+    let out = Outbox.with_capacity(2u64)
+    assert out.capacity() == 2u64
+    assert Outbox.capacity(Outbox.new()) == OUTBOX_MAX.to_u64()
+    let e = SimEvent {
+        deliver_tick: 5u64,
+        seq_id: 0u64,
+        kind: .Custom(7u32),
+        node_id: 1u32,
+        from_node: 0u32,
+        to_node: 1u32,
+        payload_slot: 0u32,
+        arg: 99u64,
+    }
+    out.push(e)
+    out.push(e)
+    assert out.len() == 2u64
+    if out.get_view(1u64) is .Some(view) {
+        assert view.kind == .Custom(7)
+        assert view.arg == 99u64
+    } else {
+        assert false
+    }
+    out.clear()
+    assert out.is_empty()
+}

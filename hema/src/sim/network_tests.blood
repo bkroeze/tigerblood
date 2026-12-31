@@ -129,6 +129,123 @@ test "reorder adds extra latency" {
     assert e.deliver_tick == 106u64
 }
 
+test "non-default two-node packet pool drains without leaks" {
+    let bounds = PacketPoolConfig {
+        nodes_max: 2u32,
+        packet_bytes_max: 64u32,
+        packet_pool_max: 4u32,
+        link_inflight_max: 2u32,
+    }
+    let sim = PacketSimulator.new_with_pool(NetworkConfig.none(), bounds)
+    assert sim.pool_config().nodes_max == 2u32
+    assert sim.pool_config().packet_bytes_max == 64u32
+    assert sim.pool_config().packet_pool_max == 4u32
+    assert sim.pool_config().link_inflight_max == 2u32
+    assert PacketPoolConfig.default().nodes_max == hema.core.NODES_MAX
+    assert PacketPoolConfig.default().packet_bytes_max == hema.core.PACKET_BYTES_MAX
+    assert PacketPoolConfig.default().packet_pool_max == hema.core.PACKET_POOL_MAX
+    assert PacketPoolConfig.default().link_inflight_max == LINK_INFLIGHT_MAX
+    assert sim.free_count() == 4u64
+    let prng = Prng.new(11u64)
+    let events = EventQueue.with_capacity(8u64)
+    let payload: [u8] = "client->server"
+    assert sim.send(mut prng, mut events, 1u64, 0u32, 1u32, payload)
+    assert sim.free_count() == 3u64
+    assert sim.link_inflight_count(0u32, 1u32) == 1u32
+    let e = events.pop() ?? assert false
+    assert e.kind == .PacketDeliver
+    assert e.deliver_tick == 2u64
+    assert e.from_node == 0u32
+    assert e.to_node == 1u32
+    assert same_bytes(sim.packet_view(e.payload_slot), payload)
+    sim.complete_delivery(e.payload_slot, e.from_node, e.to_node)
+    assert sim.free_count() == 4u64
+    assert sim.link_inflight_count(0u32, 1u32) == 0u32
+    assert events.is_empty()
+    sim.set_partition(0u32, 1u32, false)
+    assert !sim.send(mut prng, mut events, 2u64, 0u32, 1u32, payload)
+    assert sim.free_count() == 4u64
+    assert events.is_empty()
+}
+
+test "non-default five-node topology partitions and drains" {
+    let bounds = PacketPoolConfig {
+        nodes_max: 5u32,
+        packet_bytes_max: 32u32,
+        packet_pool_max: 8u32,
+        link_inflight_max: 2u32,
+    }
+    let sim = PacketSimulator.new_with_pool(NetworkConfig.none(), bounds)
+    let prng = Prng.new(22u64)
+    let events = EventQueue.with_capacity(16u64)
+    let payload: [u8] = "five-node"
+    let i: u32 = 0u32
+    while i < 5u32 {
+        let to = (i + 1u32) % 5u32
+        assert sim.send(mut prng, mut events, i.to_u64() * 10u64 + 1u64, i, to, payload)
+        i = i + 1u32
+    }
+    assert events.len() == 5u64
+    assert sim.free_count() == 3u64
+    let delivered: u32 = 0u32
+    while !events.is_empty() {
+        let e = events.pop() ?? assert false
+        assert e.to_node < 5u32
+        sim.complete_delivery(e.payload_slot, e.from_node, e.to_node)
+        delivered = delivered + 1u32
+    }
+    assert delivered == 5u32
+    assert sim.free_count() == 8u64
+    let from: u32 = 0u32
+    while from < 5u32 {
+        let to: u32 = 0u32
+        while to < 5u32 {
+            assert sim.link_inflight_count(from, to) == 0u32
+            to = to + 1u32
+        }
+        from = from + 1u32
+    }
+    sim.set_partition(3u32, 4u32, false)
+    assert !sim.send(mut prng, mut events, 100u64, 3u32, 4u32, payload)
+    assert sim.free_count() == 8u64
+    sim.set_partition(3u32, 4u32, true)
+    assert sim.send(mut prng, mut events, 101u64, 3u32, 4u32, payload)
+    let last = events.pop() ?? assert false
+    sim.complete_delivery(last.payload_slot, last.from_node, last.to_node)
+    assert sim.free_count() == 8u64
+    assert events.is_empty()
+}
+
+test "4096-byte packets use larger bounded slab and leak no slots" {
+    let bounds = PacketPoolConfig {
+        nodes_max: 2u32,
+        packet_bytes_max: 4096u32,
+        packet_pool_max: 2u32,
+        link_inflight_max: 1u32,
+    }
+    let sim = PacketSimulator.new_with_pool(NetworkConfig.none(), bounds)
+    assert sim.pool_config().packet_bytes_max == 4096u32
+    assert sim.free_count() == 2u64
+    let prng = Prng.new(33u64)
+    let events = EventQueue.with_capacity(4u64)
+    let payload = Vec.with_capacity<u8>(4096u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        payload.push((i % 251u64).to_u8())
+        i = i + 1u64
+    }
+    assert payload.len() == 4096u64
+    assert sim.send(mut prng, mut events, 7u64, 0u32, 1u32, payload.view_of())
+    assert sim.free_count() == 1u64
+    let e = events.pop() ?? assert false
+    assert sim.packet_len(e.payload_slot) == 4096u32
+    assert same_bytes(sim.packet_view(e.payload_slot), payload.view_of())
+    sim.complete_delivery(e.payload_slot, e.from_node, e.to_node)
+    assert sim.free_count() == 2u64
+    assert sim.link_inflight_count(0u32, 1u32) == 0u32
+    assert events.is_empty()
+}
+
 test "same seed and schedule replay identically" {
     let cfg = NetworkConfig {
         drop_num: 1u32,

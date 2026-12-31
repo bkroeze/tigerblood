@@ -176,16 +176,17 @@ pub fn verify_no_leaks(
     network: hema.sim.PacketSimulator,
     events: hema.sim.EventQueue,
 ) -> Result<(), CheckViolation> {
-    if network.free_count() != hema.core.PACKET_POOL_MAX.to_u64() {
+    let bounds = network.pool_config()
+    if network.free_count() != bounds.packet_pool_max.to_u64() {
         return .Err(.LeakedResource)
     }
     if !events.is_empty() {
         return .Err(.LeakedResource)
     }
     let from: u32 = 0u32
-    while from < hema.core.NODES_MAX {
+    while from < bounds.nodes_max {
         let to: u32 = 0u32
-        while to < hema.core.NODES_MAX {
+        while to < bounds.nodes_max {
             if network.link_inflight_count(from, to) != 0u32 {
                 return .Err(.LeakedResource)
             }
@@ -199,10 +200,11 @@ pub fn verify_no_leaks(
 /// Disable faults, heal all partitions, and restart all crashed nodes.
 pub fn heal(mut network: hema.sim.PacketSimulator, mut cluster: Cluster) {
     network.set_config(hema.sim.NetworkConfig.none())
+    let nodes_max = network.pool_config().nodes_max
     let a: u32 = 0u32
-    while a < hema.core.NODES_MAX {
+    while a < nodes_max {
         let b: u32 = 0u32
-        while b < hema.core.NODES_MAX {
+        while b < nodes_max {
             if a != b {
                 network.set_link(a, b, true)
             }
@@ -211,7 +213,7 @@ pub fn heal(mut network: hema.sim.PacketSimulator, mut cluster: Cluster) {
         a = a + 1u32
     }
     let i: u32 = 0u32
-    while i < hema.core.NODES_MAX {
+    while i < nodes_max {
         if !cluster.is_running(i) {
             cluster.restart(i)
         }
@@ -233,7 +235,7 @@ pub fn build_report(
         valid_dropped: oracle.valid_dropped,
         invalid_rejected: oracle.invalid_rejected,
         retries_seen: oracle.retries_seen,
-        leaked_packets: hema.core.PACKET_POOL_MAX.to_u64() - network.free_count(),
+        leaked_packets: network.pool_config().packet_pool_max.to_u64() - network.free_count(),
         pending_events: events.len(),
         sent_packets: network.sent_count(),
         dropped_packets: network.dropped_count(),

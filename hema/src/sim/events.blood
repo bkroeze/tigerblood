@@ -9,13 +9,25 @@ pub const EVENT_QUEUE_MAX: u32 = 8192
 pub struct EventQueue {
     items: Vec<hema.core.SimEvent>,
     next_seq: u64,
+    capacity: u64,
 }
 
 pub fn EventQueue.new() -> EventQueue {
+    EventQueue.with_capacity(EVENT_QUEUE_MAX.to_u64())
+}
+
+/// Create a fixed-capacity queue; capacity is validated and never grows.
+pub fn EventQueue.with_capacity(max: u64) -> EventQueue {
+    assert max > 0u64
     EventQueue {
-        items: Vec.with_capacity<hema.core.SimEvent>(EVENT_QUEUE_MAX.to_u64()),
+        items: Vec.with_capacity<hema.core.SimEvent>(max),
         next_seq: 0u64,
+        capacity: max,
     }
+}
+
+pub fn EventQueue.capacity(queue: EventQueue) -> u64 {
+    queue.capacity
 }
 
 pub fn EventQueue.len(queue: EventQueue) -> u64 {
@@ -47,7 +59,7 @@ pub fn EventQueue.schedule(
     payload_slot: u32,
     arg: u64,
 ) -> u64 {
-    assert queue.items.len() < EVENT_QUEUE_MAX.to_u64()
+    assert queue.items.len() < queue.capacity
     let seq = queue.next_seq
     queue.next_seq = seq + 1u64
     let event = hema.core.SimEvent {
@@ -64,6 +76,24 @@ pub fn EventQueue.schedule(
     let child: u64 = queue.items.len() - 1u64
     queue.sift_up(child)
     seq
+}
+
+/// Schedule a caller-tagged event; `payload` is carried in `SimEvent.arg`.
+pub fn EventQueue.schedule_custom(
+    mut queue: EventQueue,
+    deliver_tick: u64,
+    tag: u32,
+    payload: u64,
+) -> u64 {
+    queue.schedule(
+        deliver_tick,
+        hema.core.EventKind.Custom(tag),
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        payload,
+    )
 }
 
 fn EventQueue.sift_up(mut queue: EventQueue, child_start: u64) {
